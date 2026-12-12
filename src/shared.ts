@@ -1,6 +1,6 @@
 // Types and helpers shared by every part of the extension.
 
-export type Sensitivity = 'low' | 'medium' | 'high' | 'strict';
+export type Sensitivity = 'low' | 'medium' | 'high';
 
 export interface Settings {
   enabled: boolean;
@@ -47,8 +47,6 @@ export function isUnsafe(s: Scores, level: Sensitivity): boolean {
       return explicit >= 0.45 || s.sexy >= 0.75 || explicit + s.sexy >= 0.8;
     case 'high':
       return explicit >= 0.25 || s.sexy >= 0.45 || explicit + s.sexy >= 0.55;
-    case 'strict':
-      return explicit >= 0.12 || s.sexy >= 0.2 || explicit + s.sexy >= 0.25;
   }
 }
 

@@ -20,7 +20,7 @@ Hızlı kalması için:
 
 ## Kullanım
 
-- **Araç çubuğu simgesi:** aç/kapat, hassasiyet (Düşük / Orta / Yüksek / Çok sıkı), bulanıklık miktarı, “bu sitede kapat”.
+- **Araç çubuğu simgesi:** aç/kapat, hassasiyet (Düşük / Orta / Yüksek), bulanıklık miktarı, “bu sitede kapat”.
 - **Alt + tık:** tek bir görseli ya da videoyu aç/kapat.
 - **Sağ tık → “SafEkran: bunu göster / gizle”.**
 - Simgedeki sayı, o sekmede gizlenen öğe sayısıdır.
@@ -32,7 +32,6 @@ Hassasiyet seviyeleri:
 | Düşük | Yalnızca açıkça müstehcen görseller |
 | Orta (önerilen) | Müstehcen ve belirgin şekilde kışkırtıcı görseller |
 | Yüksek | Mayo, iç çamaşırı ve şüpheli her şey; incelenemeyen görseller de gizli kalır |
-| Çok sıkı | Biraz açık her kıyafet; normal fotoğraflarda da sık sık bulanıklık olur |
 
 ## Kurulum (geliştirici modu)
 
