@@ -1,6 +1,0 @@
-{
-  "name": "SafEkran",
-  "description": "Chrome tarayıcısındaki tüm görsel, arka plan medyası ve videolarda yumuşak kenarlı otomatik bölgesel blurlama yapan Manifest V3 eklenti stüdyosu ve canlı test paneli.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

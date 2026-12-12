@@ -1,0 +1,29 @@
+:root { color-scheme: light dark; --accent: #7c3aed; --bg: #fff; --fg: #18181b; --muted: #71717a; --line: #e4e4e7; --chip: #f4f4f5; }
+@media (prefers-color-scheme: dark) { :root { --bg: #18181b; --fg: #fafafa; --muted: #a1a1aa; --line: #3f3f46; --chip: #27272a; } }
+* { box-sizing: border-box; }
+body { margin: 0; width: 300px; font: 13px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+header { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 15px; margin: 0; flex: 1; }
+section { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.label { font-weight: 600; margin-bottom: 6px; }
+.row .label { margin: 0; }
+.muted { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+.row .muted { margin: 0; word-break: break-all; }
+button { font: inherit; cursor: pointer; border: 1px solid var(--line); background: var(--chip); color: var(--fg); border-radius: 8px; padding: 6px 10px; }
+button:hover { border-color: var(--accent); }
+.segmented { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+.segmented button[aria-checked="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+input[type="range"] { width: 100%; accent-color: var(--accent); }
+.stats { display: grid; grid-template-columns: 1fr 1fr; text-align: center; }
+.stats strong { display: block; font-size: 20px; }
+.stats span { color: var(--muted); font-size: 12px; }
+footer { display: flex; flex-direction: column; gap: 2px; padding: 10px 14px; }
+footer .muted { margin: 0; }
+.switch { position: relative; width: 38px; height: 22px; flex: none; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch span { position: absolute; inset: 0; background: var(--line); border-radius: 999px; transition: background .15s; cursor: pointer; }
+.switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.switch input:checked + span { background: var(--accent); }
+.switch input:checked + span::after { transform: translateX(16px); }
+body.off section:not(#site-row) { opacity: .5; pointer-events: none; }

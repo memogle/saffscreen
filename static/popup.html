@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>SafEkran</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/32.png" alt="" width="24" height="24">
+    <h1>SafEkran</h1>
+    <label class="switch" title="Koruma açık/kapalı">
+      <input type="checkbox" id="enabled">
+      <span></span>
+    </label>
+  </header>
+
+  <section id="site-row" class="row">
+    <div>
+      <div class="label">Bu site</div>
+      <div class="muted" id="host">—</div>
+    </div>
+    <button id="site-toggle" type="button">Bu sitede kapat</button>
+  </section>
+
+  <section>
+    <div class="label">Hassasiyet</div>
+    <div class="segmented" role="radiogroup">
+      <button type="button" data-level="low">Düşük</button>
+      <button type="button" data-level="medium">Orta</button>
+      <button type="button" data-level="high">Yüksek</button>
+    </div>
+    <p class="muted" id="level-help"></p>
+  </section>
+
+  <section class="row">
+    <div>
+      <div class="label">Bölgesel kapatma</div>
+      <div class="muted">Dekolte, askılı/sıfır kol, bikini gibi açık bölgeleri yumuşak bulanıklıkla kapatır. Erkeklerde çalışmaz.</div>
+    </div>
+    <label class="switch" title="Bölgesel kapatma">
+      <input type="checkbox" id="regional">
+      <span></span>
+    </label>
+  </section>
+
+  <section>
+    <div class="label">Bulanıklık şiddeti <span id="blur-value"></span></div>
+    <input type="range" id="blur" min="8" max="80" step="2">
+  </section>
+
+  <section class="regional-only">
+    <div class="label">Bölgesel bulanıklık genişliği <span id="scale-value"></span></div>
+    <input type="range" id="spot-scale" min="100" max="250" step="10">
+  </section>
+
+  <section class="regional-only">
+    <div class="label">Kenar dağınıklığı <span id="feather-value"></span></div>
+    <input type="range" id="feather" min="0" max="100" step="5">
+  </section>
+
+  <section class="stats">
+    <div><strong id="scanned">0</strong><span>incelendi</span></div>
+    <div><strong id="hidden">0</strong><span>gizlendi</span></div>
+  </section>
+
+  <footer>
+    <span id="model-status" class="muted">Model yükleniyor…</span>
+    <span class="muted">Tek bir görseli aç/kapat: Alt + tık veya sağ tık menüsü</span>
+  </footer>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
