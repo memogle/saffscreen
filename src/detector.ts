@@ -64,7 +64,7 @@ async function createSession(): Promise<ort.InferenceSession> {
   const gpu = (navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown> } }).gpu;
   if (gpu && (await gpu.requestAdapter().catch(() => null))) {
     try {
-      const s = await ort.InferenceSession.create(model, { executionProviders: ['webgpu'] });
+      const s = await ort.InferenceSession.create(model, { executionProviders: ['webgpu'], logSeverityLevel: 3 });
       detectorBackend = 'webgpu';
       return s;
     } catch (e) {
@@ -72,7 +72,7 @@ async function createSession(): Promise<ort.InferenceSession> {
     }
   }
   detectorBackend = 'wasm';
-  return ort.InferenceSession.create(model, { executionProviders: ['wasm'] });
+  return ort.InferenceSession.create(model, { executionProviders: ['wasm'], logSeverityLevel: 3 });
 }
 
 export function getDetector(): Promise<ort.InferenceSession> {
