@@ -167,8 +167,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const r = msg as RegionsRequest;
       const job =
         r.source.kind === 'data'
-          ? { type: 'regions', src: r.source.data, key: r.source.key ?? '', slot: r.slot && `${sender.tab?.id}:${sender.frameId}:${r.slot}` }
-          : { type: 'regions', src: r.source.url, key: r.source.url };
+          ? { type: 'regions', src: r.source.data, key: r.source.key ?? '', slot: r.slot && `${sender.tab?.id}:${sender.frameId}:${r.slot}`, suggestive: r.suggestive }
+          : { type: 'regions', src: r.source.url, key: r.source.url, suggestive: r.suggestive };
       toOffscreen<RegionsResponse>(job).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
       return true;
     }

@@ -12,8 +12,12 @@ type Media = HTMLImageElement | HTMLVideoElement;
 
 interface Entry {
   patch: HTMLElement;
-  key: string;
+  regions: Region[];
 }
+
+/** User settings: how much bigger than the found region a spot is, and how soft its edge. */
+let scale = 1.4;
+let feather = 45; // 0 = hard edge, 100 = all fade
 
 const entries = new Map<Media, Entry>();
 const ro = new ResizeObserver((items) => items.forEach((it) => reposition(it.target as Media)));
@@ -73,38 +77,81 @@ function tick() {
   if (entries.size) timer = window.setTimeout(tick, 500);
 }
 
+function placeSpot(spot: HTMLElement, r: Region) {
+  // Grow the region around its centre; the radial mask fades the edge out,
+  // so a bigger fade needs a bigger spot to still cover the middle.
+  const k = scale * (1 + feather / 250);
+  const w = r.w * k;
+  const h = r.h * k;
+  spot.style.left = `${(r.x + r.w / 2 - w / 2) * 100}%`;
+  spot.style.top = `${(r.y + r.h / 2 - h / 2) * 100}%`;
+  spot.style.width = `${w * 100}%`;
+  spot.style.height = `${h * 100}%`;
+  const solid = Math.max(5, 90 - feather * 0.85);
+  const mask = `radial-gradient(closest-side,#000 ${solid}%,transparent 100%)`;
+  spot.style.maskImage = mask;
+  spot.style.setProperty('-webkit-mask-image', mask);
+}
+
 function makeSpot(r: Region): HTMLElement {
   const spot = document.createElement('div');
-  // Slightly larger than the region; the radial mask fades the edge out.
-  const padX = r.w * 0.12;
-  const padY = r.h * 0.12;
   spot.style.cssText =
-    `position:absolute;left:${(r.x - padX) * 100}%;top:${(r.y - padY) * 100}%;` +
-    `width:${(r.w + 2 * padX) * 100}%;height:${(r.h + 2 * padY) * 100}%;` +
+    'position:absolute;' +
     'backdrop-filter:blur(calc(var(--saff-blur,28px) * 1.2));-webkit-backdrop-filter:blur(calc(var(--saff-blur,28px) * 1.2));' +
-    'mask-image:radial-gradient(closest-side,#000 55%,transparent 100%);-webkit-mask-image:radial-gradient(closest-side,#000 55%,transparent 100%);';
+    // Video: glide to the new place instead of jumping.
+    'transition:left .25s linear,top .25s linear,width .25s linear,height .25s linear;';
+  placeSpot(spot, r);
   return spot;
+}
+
+function render(e: Entry) {
+  const spots = [...e.patch.children] as HTMLElement[];
+  if (spots.length === e.regions.length) e.regions.forEach((r, i) => placeSpot(spots[i], r));
+  else e.patch.replaceChildren(...e.regions.map(makeSpot));
 }
 
 /** Show (or update) the soft blur spots for one element. An empty list removes them. */
 export function setRegions(el: Media, regions: Region[]) {
   if (!regions.length) return remove(el);
-  const key = regions.map((r) => [r.x, r.y, r.w, r.h].map((v) => v.toFixed(3)).join(',')).join(';');
   let e = entries.get(el);
   if (!e) {
     const patch = document.createElement('saff-patch');
     patch.setAttribute('aria-hidden', 'true');
     patch.style.cssText = 'position:absolute;display:block;pointer-events:none;overflow:hidden;margin:0;padding:0;border:0;';
-    e = { patch, key: '' };
+    e = { patch, regions: [] };
     entries.set(el, e);
     ro.observe(el);
   }
-  if (e.key !== key) {
-    e.key = key;
-    e.patch.replaceChildren(...regions.map(makeSpot));
-  }
+  // Keep each spot on the nearest new region, so moving people glide.
+  const next = e.regions.length === regions.length ? matchOrder(e.regions, regions) : regions;
+  e.regions = next;
+  render(e);
   reposition(el);
   if (!timer) timer = window.setTimeout(tick, 500);
+}
+
+function matchOrder(prev: Region[], next: Region[]): Region[] {
+  const left = [...next];
+  return prev.map((p) => {
+    let bi = 0;
+    let bd = Infinity;
+    left.forEach((n, i) => {
+      const d = Math.hypot(n.x + n.w / 2 - p.x - p.w / 2, n.y + n.h / 2 - p.y - p.h / 2);
+      if (d < bd) {
+        bd = d;
+        bi = i;
+      }
+    });
+    return left.splice(bi, 1)[0];
+  });
+}
+
+/** Spot size (1 = the found region) and edge softness (0..100). */
+export function setSpotStyle(nextScale: number, nextFeather: number) {
+  if (nextScale === scale && nextFeather === feather) return;
+  scale = nextScale;
+  feather = nextFeather;
+  for (const e of entries.values()) render(e);
 }
 
 export function remove(el: Media) {

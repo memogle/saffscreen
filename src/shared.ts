@@ -11,6 +11,10 @@ export interface Settings {
   disabledSites: string[];
   /** In images the NSFW model cleared, softly blur revealing regions on women (cleavage, bikini...). */
   regional: boolean;
+  /** Regional spot size: 1 = the found region, 2 = twice as wide and tall. */
+  spotScale: number;
+  /** Regional spot edge softness, 0 (hard) .. 100 (all fade). */
+  feather: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -19,6 +23,8 @@ export const DEFAULT_SETTINGS: Settings = {
   blur: 28,
   disabledSites: [],
   regional: true,
+  spotScale: 1.4,
+  feather: 45,
 };
 
 export async function getSettings(): Promise<Settings> {
@@ -119,6 +125,8 @@ export interface RegionsRequest {
   source: { kind: 'data'; data: string; key?: string } | { kind: 'url'; url: string };
   /** Video frames: only the newest request for this slot is processed. */
   slot?: string;
+  /** The NSFW model's sexy + porn + hentai score for this picture (a cue for faceless shots). */
+  suggestive?: number;
 }
 
 export interface OffscreenRegions {
@@ -127,6 +135,13 @@ export interface OffscreenRegions {
   src: string;
   key: string;
   slot?: string;
+  suggestive?: number;
 }
 
-export type RegionsResponse = { ok: true; regions: Region[]; debug?: string } | { ok: false; error: string };
+export type RegionsResponse = { ok: true; regions: Region[]; whole: boolean; debug?: string } | { ok: false; error: string };
+
+/** What the regional pass decided for one picture. */
+export interface RegionVerdict {
+  regions: Region[];
+  whole: boolean;
+}

@@ -1,6 +1,6 @@
 {
   "name": "safekran",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "private": true,
   "description": "SafEkran: cihaz içi yapay zekâ ile müstehcen görselleri anında bulanıklaştıran Chrome eklentisi (Manifest V3).",
   "type": "module",

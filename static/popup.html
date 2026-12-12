@@ -45,8 +45,18 @@
   </section>
 
   <section>
-    <div class="label">Bulanıklık <span id="blur-value"></span></div>
-    <input type="range" id="blur" min="8" max="60" step="2">
+    <div class="label">Bulanıklık şiddeti <span id="blur-value"></span></div>
+    <input type="range" id="blur" min="8" max="80" step="2">
+  </section>
+
+  <section class="regional-only">
+    <div class="label">Bölgesel bulanıklık genişliği <span id="scale-value"></span></div>
+    <input type="range" id="spot-scale" min="100" max="250" step="10">
+  </section>
+
+  <section class="regional-only">
+    <div class="label">Kenar dağınıklığı <span id="feather-value"></span></div>
+    <input type="range" id="feather" min="0" max="100" step="5">
   </section>
 
   <section class="stats">

@@ -264,7 +264,7 @@ async function runBatch(batch: Job[]) {
 
 // ---- Revealing regions (regional blur) ----
 
-const regionCache = new Map<string, { regions: Region[]; debug: string }>();
+const regionCache = new Map<string, { regions: Region[]; whole: boolean; debug: string }>();
 let regionChain: Promise<unknown> = Promise.resolve();
 /** For video frames only the newest request per slot matters. */
 const latestSlot = new Map<string, number>();
@@ -280,10 +280,10 @@ async function regions(req: OffscreenRegions): Promise<RegionsResponse> {
   const run = regionChain.then(async (): Promise<RegionsResponse> => {
     if (req.slot && latestSlot.get(req.slot) !== seq) return { ok: false, error: 'stale' };
     const blob = await fetchBlob(req.src);
-    if (blob.type.includes('svg')) return { ok: true, regions: [] };
+    if (blob.type.includes('svg')) return { ok: true, regions: [], whole: false };
     const bmp = await createImageBitmap(blob);
     try {
-      const r = await revealingRegions(bmp);
+      const r = await revealingRegions(bmp, req.suggestive ?? 0, !!req.slot);
       if (req.key) {
         regionCache.set(req.key, r);
         if (regionCache.size > 2000) regionCache.delete(regionCache.keys().next().value!);

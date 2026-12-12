@@ -88,8 +88,12 @@ export function getDetector(): Promise<ort.InferenceSession> {
 const canvas = new OffscreenCanvas(INPUT, INPUT);
 const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
 
-async function detect(bmp: ImageBitmap): Promise<Det[]> {
+/** Video frames use a smaller input: about twice as fast, people are usually large. */
+const FAST_INPUT = 448;
+
+async function detect(bmp: ImageBitmap, INPUT: number): Promise<Det[]> {
   const session = await getDetector();
+  if (canvas.width !== INPUT) canvas.width = canvas.height = INPUT;
   // Letterbox like NudeNet: image at top-left of a square, padded with black.
   const side = Math.max(bmp.width, bmp.height);
   const k = INPUT / side;
@@ -178,79 +182,134 @@ function longHair(skin: SkinMap, f: Det, W: number, H: number): number {
   return Math.max(left, right);
 }
 
-/** Returns normalized (0..1) ellipses to blur, or [] when nothing is revealing. */
-export async function revealingRegions(bmp: ImageBitmap): Promise<{ regions: Region[]; debug: string }> {
-  const dets = await detect(bmp);
+export interface Revealing {
+  regions: Region[];
+  /** A woman shows several bare areas (or a lot of skin): hide the whole image. */
+  whole: boolean;
+  debug: string;
+}
+
+/** Female-specific body boxes, used to tell a woman's body when no face is in view. */
+const FEMALE_BODY: Partial<Record<Label, number>> = {
+  FEMALE_BREAST_COVERED: 0.35,
+  FEMALE_BREAST_EXPOSED: 0.3,
+  FEMALE_GENITALIA_COVERED: 0.35,
+  FEMALE_GENITALIA_EXPOSED: 0.3,
+  BUTTOCKS_EXPOSED: 0.35,
+  BUTTOCKS_COVERED: 0.45,
+};
+
+/**
+ * Finds what to hide on women. `suggestive` is the NSFW model's sexy+porn
+ * score for the same picture, used as an extra cue for faceless shots.
+ */
+export async function revealingRegions(bmp: ImageBitmap, suggestive = 0, fast = false): Promise<Revealing> {
+  const dets = await detect(bmp, fast ? FAST_INPUT : INPUT);
   const W = bmp.width;
   const H = bmp.height;
-  const picked: Det[] = [];
   const notes: string[] = [];
-
-  for (const d of dets) {
-    const min = EXPLICIT[d.label];
-    if (min != null && d.score >= min) {
-      picked.push(grow(d, 0.15, 0.15, 0.15, 0.15));
-      notes.push(`${d.label} ${d.score.toFixed(2)}`);
-    }
-  }
-
-  const breasts = dets.filter((d) => d.label === 'FEMALE_BREAST_COVERED' && d.score >= 0.35);
-  const faces = dets.filter((d) => (d.label === 'FACE_FEMALE' || d.label === 'FACE_MALE') && d.score >= 0.3);
-  const anyMale = dets.some((d) => (d.label === 'MALE_BREAST_EXPOSED' || d.label === 'MALE_GENITALIA_EXPOSED') && d.score >= 0.4);
-  const candidates: { det: Det; area: Det; minSkin: number }[] = [];
-  // Cleavage, bra, bikini top, strappy or sleeveless top: bare skin on and above the chest.
-  for (const b of breasts) candidates.push({ det: grow(b, 0.25, 0.6, 0.25, 0.1), area: grow(b, 0.1, 0.6, 0.1, 0), minSkin: 0.2 });
-  for (const d of dets) {
-    // Bare midriff (crop tops, bikinis) and bare armpits/shoulders (sleeveless) next to a chest box.
-    if (d.label === 'BELLY_EXPOSED' && d.score >= 0.5 && breasts.some((b) => near(b, d, 2.5)))
-      candidates.push({ det: grow(d, 0.2, 0.2, 0.2, 0.2), area: d, minSkin: 0.3 });
-    if (d.label === 'ARMPITS_EXPOSED' && d.score >= 0.45 && breasts.some((b) => near(b, d, 2.5)))
-      candidates.push({ det: grow(d, 0.5, 0.6, 0.5, 0.3), area: grow(d, 0.3, 0.6, 0.3, 0), minSkin: 0.25 });
-    // Lingerie / swimwear bottoms: covered, with lots of bare skin around (also faceless product shots).
-    if ((d.label === 'BUTTOCKS_COVERED' || d.label === 'FEMALE_GENITALIA_COVERED') && d.score >= 0.5 && !anyMale)
-      candidates.push({ det: grow(d, 0.3, 0.2, 0.3, 0.3), area: grow(d, 0.3, 0, 0.3, 0.5), minSkin: 0.35 });
-  }
-  // Sleeveless or strappy top with no chest box: a female face with a bare
-  // armpit next to it. Blur the shoulders and upper chest under the face.
-  if (!breasts.length) {
-    for (const f of faces) {
-      if (f.label !== 'FACE_FEMALE' || f.score < 0.6) continue;
-      const pit = dets.find((d) => d.label === 'ARMPITS_EXPOSED' && d.score >= 0.5 && near(f, d, 3));
-      if (!pit) continue;
-      const zone: Det = { ...f, x: f.x + f.w / 2 - 1.4 * f.w, y: f.y + f.h * 0.9, w: 2.8 * f.w, h: 1.7 * f.h };
-      candidates.push({ det: { ...zone, label: 'ARMPITS_EXPOSED', score: pit.score }, area: zone, minSkin: 0.3 });
-    }
-  }
-
-  if (candidates.length) {
-    const skin = await skinMap(bmp);
-    const hair = new Map(faces.map((f) => [f, longHair(skin, f, W, H)]));
-    for (const c of candidates) {
-      const share = skin.share(c.area.x / W, c.area.y / H, (c.area.x + c.area.w) / W, (c.area.y + c.area.h) / H);
-      // Gender gate. NudeNet calls many men "female", so the face it belongs
-      // to must also have long hair falling below the chin. A body with no
-      // face in view (product shots) is judged by the body boxes alone.
-      const face = faces
-        .filter((f) => near(f, c.det, 4))
-        .sort((p, q) => dist(p, c.det) - dist(q, c.det))[0];
-      const h = face ? hair.get(face)! : -1;
-      const woman = !face || (face.label === 'FACE_FEMALE' && h >= MIN_HAIR);
-      notes.push(
-        `${c.det.label} ${c.det.score.toFixed(2)} ten ${(share * 100).toFixed(0)}%` +
-          (face ? ` yüz ${face.label === 'FACE_FEMALE' ? 'K' : 'E'} saç ${(h * 100).toFixed(0)}%` : ' yüz yok'),
-      );
-      if (woman && share >= c.minSkin) picked.push(c.det);
-    }
-  }
-
-  const regions = picked.map((d) => ({
-    x: Math.max(0, d.x / W),
-    y: Math.max(0, d.y / H),
-    w: Math.min(1, (d.x + d.w) / W) - Math.max(0, d.x / W),
-    h: Math.min(1, (d.y + d.h) / H) - Math.max(0, d.y / H),
-  }));
   const raw = dets.map((d) => `${d.label.toLowerCase()} ${d.score.toFixed(2)}`).join(', ');
-  return { regions: mergeRegions(regions), debug: [...notes, raw && `ham: ${raw}`].filter(Boolean).join(' | ') };
+  const done = (regions: Region[], whole: boolean): Revealing => ({
+    regions: mergeRegions(regions),
+    whole,
+    debug: [...notes, raw && `ham: ${raw}`].filter(Boolean).join(' | '),
+  });
+
+  const anyMaleBody = dets.some((d) => (d.label === 'MALE_BREAST_EXPOSED' || d.label === 'MALE_GENITALIA_EXPOSED') && d.score >= 0.4);
+  const explicit = dets.filter((d) => {
+    const min = EXPLICIT[d.label];
+    return min != null && d.score >= min && !(anyMaleBody && d.label === 'BUTTOCKS_EXPOSED');
+  });
+  if (explicit.length) {
+    notes.push(...explicit.map((d) => `${d.label} ${d.score.toFixed(2)}`));
+    return done([], true);
+  }
+
+  // Weak face boxes are often not faces at all: ignore them.
+  const faces = dets.filter((d) => (d.label === 'FACE_FEMALE' || d.label === 'FACE_MALE') && d.score >= 0.5);
+  // No possible woman (men only, objects): skip the segmenter, it is the slow part on CPU.
+  const maybeWoman =
+    faces.some((f) => f.label === 'FACE_FEMALE') ||
+    dets.some((d) => FEMALE_BODY[d.label] != null && d.score >= FEMALE_BODY[d.label]!) ||
+    (!faces.length && suggestive >= 0.2);
+  if (!maybeWoman || anyMaleBody) {
+    notes.push('kadın yok');
+    return done([], false);
+  }
+  const skin = await skinMap(bmp);
+  // Gender gate: NudeNet calls many men "female", so a woman's face also
+  // needs long hair falling below the chin, or (tied-up hair) a confident
+  // female chest box right under it.
+  const womanFace = new Map<Det, boolean>();
+  for (const f of faces) {
+    const h = longHair(skin, f, W, H);
+    const chest = dets.some(
+      (d) => ((d.label === 'FEMALE_BREAST_COVERED' && d.score >= 0.65) || (d.label === 'FEMALE_BREAST_EXPOSED' && d.score >= 0.3)) && near(f, d, 3),
+    );
+    womanFace.set(f, f.label === 'FACE_FEMALE' && (h >= MIN_HAIR || (h >= 0.02 && chest)));
+    notes.push(`yüz ${f.label === 'FACE_FEMALE' ? 'K' : 'E'} ${f.score.toFixed(2)} saç ${(h * 100).toFixed(0)}% → ${womanFace.get(f) ? 'kadın' : 'erkek'}`);
+  }
+  const nearestFace = (cx: number, cy: number): Det | undefined => {
+    let best: Det | undefined;
+    let bd = Infinity;
+    for (const f of faces) {
+      const d = Math.hypot((f.x + f.w / 2) / W - cx, ((f.y + f.h / 2) / H - cy) * 0.6);
+      if (d < bd) {
+        bd = d;
+        best = f;
+      }
+    }
+    return best;
+  };
+  const belongsToWoman = (cx: number, cy: number): boolean => {
+    const f = nearestFace(cx, cy);
+    return f ? womanFace.get(f)! : true;
+  };
+
+  // Is there a woman? A woman's face, a female body box that is not a man's,
+  // or (no face at all) a suggestive picture.
+  const bodyCues = dets.filter((d) => {
+    const min = FEMALE_BODY[d.label];
+    if (min == null || d.score < min || anyMaleBody) return false;
+    return belongsToWoman((d.x + d.w / 2) / W, (d.y + d.h / 2) / H);
+  });
+  const women = [...womanFace.values()].some(Boolean) || bodyCues.length > 0 || (!faces.length && suggestive >= 0.2 && !anyMaleBody);
+  notes.push(`kadın ${women ? 'var' : 'yok'} (beden ${bodyCues.length}, nsfw ${suggestive.toFixed(2)})`);
+  if (!women) return done([], false);
+
+  // Bare-skin areas on women: arms, legs, chest, midriff, back. A hand is
+  // smaller than a face, a bare forearm or leg is bigger.
+  const womanFaces = faces.filter((f) => womanFace.get(f));
+  const faceArea = womanFaces.length ? Math.max(...womanFaces.map((f) => (f.w * f.h) / (W * H))) : 0;
+  const minArea = Math.max(0.006, faceArea * 0.9);
+  const areas: Region[] = [];
+  let largest = 0;
+  for (const p of skin.patches) {
+    if (p.area < minArea) break;
+    if (!belongsToWoman(p.x + p.w / 2, p.y + p.h / 2)) continue;
+    areas.push({ x: p.x, y: p.y, w: p.w, h: p.h });
+    largest = Math.max(largest, p.area);
+    notes.push(`açık alan ${(p.area * 100).toFixed(1)}%`);
+  }
+  // Cleavage under a dress strap etc. that the skin patches can miss.
+  for (const b of dets) {
+    if (b.label !== 'FEMALE_BREAST_COVERED' || b.score < 0.35) continue;
+    const z = grow(b, 0.1, 0.6, 0.1, 0);
+    const share = skin.share(z.x / W, z.y / H, (z.x + z.w) / W, (z.y + z.h) / H);
+    if (share >= 0.2 && belongsToWoman((b.x + b.w / 2) / W, (b.y + b.h / 2) / H)) {
+      const g = grow(b, 0.25, 0.6, 0.25, 0.1);
+      areas.push({ x: g.x / W, y: g.y / H, w: g.w / W, h: g.h / H });
+      notes.push(`dekolte ten ${(share * 100).toFixed(0)}%`);
+    }
+  }
+  // One small bare patch alone (a hand, a V-neck) is not worth a spot.
+  if (areas.length === 1 && !notes.some((n) => n.startsWith('dekolte')) && largest < 0.025) areas.length = 0;
+  const merged = mergeRegions(areas);
+  const bare = faces.length && faces.some((f) => !womanFace.get(f)) ? 0 : skin.bareRatio;
+  notes.push(`açık oran ${(bare * 100).toFixed(0)}%`);
+  // Several bare areas (cleavage + midriff, arms + legs...) or mostly bare: hide it all.
+  const whole = areas.length >= 2 || bare >= 0.35;
+  return done(whole ? [] : merged, whole);
 }
 
 /** Merge heavily overlapping ellipses so one person gets one soft patch. */

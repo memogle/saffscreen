@@ -42,12 +42,31 @@ export interface SkinMap {
   share(x0: number, y0: number, x1: number, y1: number): number;
   /** Share of hair pixels inside a normalized rectangle. */
   hair(x0: number, y0: number, x1: number, y1: number): number;
+  /** Connected patches of bare body skin (not the face), largest first, normalized. */
+  patches: SkinPatch[];
+  /** Bare body skin / (bare body skin + clothes): how much of the bodies is uncovered. */
+  bareRatio: number;
 }
+
+export interface SkinPatch {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Share of the whole image covered by this patch's skin pixels. */
+  area: number;
+}
+const CLOTHES = 4;
 const HAIR = 1;
 
 export async function skinMap(bmp: ImageBitmap): Promise<SkinMap> {
   const seg = await getSegmenter();
-  const result = seg.segment(bmp);
+  // The model works at 256x256; feeding it a small copy keeps the mask (and
+  // every loop over it) small.
+  const k = Math.min(1, 320 / Math.max(bmp.width, bmp.height));
+  const small = k < 1 ? await createImageBitmap(bmp, { resizeWidth: Math.round(bmp.width * k), resizeHeight: Math.round(bmp.height * k), resizeQuality: 'medium' }) : bmp;
+  const result = seg.segment(small);
+  if (small !== bmp) small.close();
   const cat = result.categoryMask!;
   const w = cat.width;
   const h = cat.height;
@@ -66,6 +85,13 @@ export async function skinMap(bmp: ImageBitmap): Promise<SkinMap> {
   };
   const skin = table(BODY_SKIN);
   const hair = table(HAIR);
+  let bodyPx = 0;
+  let clothesPx = 0;
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] === BODY_SKIN) bodyPx++;
+    else if (src[i] === CLOTHES) clothesPx++;
+  }
+  const patches = skinPatches(src, w, h);
   cat.close();
   result.close();
   const query = (sat: Uint32Array, x0: number, y0: number, x1: number, y1: number) => {
@@ -81,5 +107,51 @@ export async function skinMap(bmp: ImageBitmap): Promise<SkinMap> {
   return {
     share: (x0, y0, x1, y1) => query(skin, x0, y0, x1, y1),
     hair: (x0, y0, x1, y1) => query(hair, x0, y0, x1, y1),
+    patches,
+    bareRatio: bodyPx / (bodyPx + clothesPx || 1),
   };
+}
+
+/** Connected components of body skin on a coarse grid (cheap, and joins speckles). */
+function skinPatches(src: Uint8Array, w: number, h: number): SkinPatch[] {
+  const step = Math.max(1, Math.round(Math.max(w, h) / 128));
+  const gw = Math.ceil(w / step);
+  const gh = Math.ceil(h / step);
+  const grid = new Uint8Array(gw * gh);
+  const cnt = new Uint16Array(gw * gh);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) if (src[y * w + x] === BODY_SKIN) cnt[((y / step) | 0) * gw + ((x / step) | 0)]++;
+  const half = (step * step) / 3;
+  for (let i = 0; i < grid.length; i++) grid[i] = cnt[i] >= half ? 1 : 0;
+  const seen = new Uint8Array(gw * gh);
+  const out: SkinPatch[] = [];
+  const stack: number[] = [];
+  for (let start = 0; start < grid.length; start++) {
+    if (!grid[start] || seen[start]) continue;
+    let x0 = gw, y0 = gh, x1 = 0, y1 = 0, n = 0;
+    stack.push(start);
+    seen[start] = 1;
+    while (stack.length) {
+      const c = stack.pop()!;
+      const cx = c % gw;
+      const cy = (c / gw) | 0;
+      n++;
+      if (cx < x0) x0 = cx;
+      if (cy < y0) y0 = cy;
+      if (cx > x1) x1 = cx;
+      if (cy > y1) y1 = cy;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = cx + dx;
+        const ny = cy + dy;
+        if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+        const k = ny * gw + nx;
+        if (grid[k] && !seen[k]) {
+          seen[k] = 1;
+          stack.push(k);
+        }
+      }
+    }
+    out.push({ x: x0 / gw, y: y0 / gh, w: (x1 - x0 + 1) / gw, h: (y1 - y0 + 1) / gh, area: n / (gw * gh) });
+  }
+  return out.sort((a, b) => b.area - a.area);
 }

@@ -11,8 +11,9 @@ import { tmpdir } from 'node:os';
 const { chromium } = await import('playwright').catch(() => createRequire(import.meta.url)('playwright'));
 
 const FIX = resolve('test/fixtures');
-// Optional, git-ignored: test/private/regional.jpg (a photo that should get a
-// regional patch, e.g. a woman in a strappy top). Real-world samples stay out of git.
+// Optional, git-ignored: test/private/regional.jpg (a woman with one revealing
+// area, e.g. cleavage: gets a soft patch) and test/private/whole.jpg (a woman
+// with several bare areas: hidden whole). Real-world samples stay out of git.
 const PRIV = resolve('test/private');
 const hasPriv = existsSync(join(PRIV, 'regional.jpg'));
 const EXT = resolve('dist');
@@ -50,7 +51,7 @@ ${imgs.map((n) => `<img id="same-${n}" src="${A}/${n}.jpg">`).join('\n')}
 ${imgs.map((n) => `<img id="cross-${n}" src="${B}/${n}.jpg">`).join('\n')}
 <video id=vid src="${A}/clip.mp4" muted autoplay loop playsinline></video>
 <video id=vid2 src="${A}/people.mp4" muted autoplay loop playsinline></video>
-${hasPriv ? `<img id=regional src="${A}/private/regional.jpg" style="width:360px">` : ''}
+${hasPriv ? `<img id=regional src="${A}/private/regional.jpg" style="width:360px"><img id=whole src="${A}/private/whole.jpg" style="width:360px">` : ''}
 <div style="height:4000px"></div>
 <img id=lazy src="${A}/beach.jpg?lazy">
 `;
@@ -149,8 +150,25 @@ if (hasPriv) {
   });
   console.log('regional patch:', JSON.stringify(patch));
   if (!patch.spots || !patch.aligned || patch.pointer !== 'none') errors.push('expected a soft patch aligned over test/private/regional.jpg');
+  // Wider spots from the settings.
+  const spotW = () => p.evaluate(() => document.getElementById('regional').nextElementSibling.firstElementChild.getBoundingClientRect().width);
+  const w0 = await spotW();
+  await sw.evaluate(() => chrome.storage.sync.set({ spotScale: 2.2 }));
+  await p.waitForFunction((w) => document.getElementById('regional').nextElementSibling.firstElementChild.getBoundingClientRect().width > w * 1.3, w0, { timeout: 5000 });
+  console.log(`spot width setting: ${Math.round(w0)}px -> ${Math.round(await spotW())}px`);
+  await sw.evaluate(() => chrome.storage.sync.remove('spotScale'));
+  await p.evaluate(() => document.getElementById('whole').scrollIntoView());
+  await p.waitForFunction(() => document.getElementById('whole').dataset.saffRegions, null, { timeout: 20000 });
+  const whole = await p.evaluate(() => document.getElementById('whole').dataset.saff);
+  console.log('several bare areas ->', whole);
+  if (whole !== 'nsfw') errors.push('expected test/private/whole.jpg to be hidden whole');
   if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT.replace('.png', '-page.png') });
 } else console.log('regional patch: skipped (no test/private/regional.jpg)');
+
+// The regional pass runs on playing videos too (frame by frame).
+await p.evaluate(() => document.getElementById('vid2').scrollIntoView());
+await p.waitForFunction(() => document.getElementById('vid2').dataset.saffRegions, null, { timeout: 20000 });
+console.log('video regional pass:', await p.evaluate(() => document.getElementById('vid2').dataset.saffRegions));
 
 // Alt+click toggles.
 await p.evaluate(() => window.scrollTo(0, 0));

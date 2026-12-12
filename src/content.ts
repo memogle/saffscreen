@@ -7,7 +7,7 @@
 //  - verdicts are cached per URL, in this page and in the classifier,
 //  - videos are sampled about once a second, only while visible and playing.
 
-import { clearAll, remove as removeMask, setOverlaysHidden, setRegions } from './overlay';
+import { clearAll, remove as removeMask, setOverlaysHidden, setRegions, setSpotStyle } from './overlay';
 import {
   getSettings,
   isUnsafe,
@@ -17,7 +17,7 @@ import {
   type ClassifyResponse,
   type ImageSource,
   type Scores,
-  type Region,
+  type RegionVerdict,
   type RegionsRequest,
   type RegionsResponse,
   type Settings,
@@ -43,6 +43,8 @@ interface Info {
   segBusy: boolean;
   segDone: boolean;
   slot: string;
+  /** Regional passes in a row that found nothing (video). */
+  emptyStreak: number;
 }
 
 const SIZE = 224;
@@ -62,7 +64,7 @@ let stopped = false;
 
 const infos = new WeakMap<Media, Info>();
 let slotSeq = 0;
-const regionCache = new Map<string, Region[]>();
+const regionCache = new Map<string, RegionVerdict>();
 const pageCache = new Map<string, Scores>();
 const hidden = new Set<Media>();
 const visibleVideos = new Set<HTMLVideoElement>();
@@ -76,7 +78,7 @@ const root = document.documentElement;
 function info(el: Media): Info {
   let i = infos.get(el);
   if (!i) {
-    i = { src: '', busy: false, visible: false, nextAt: 0, safeStreak: 0, segAt: 0, segBusy: false, segDone: false, slot: String(++slotSeq) };
+    i = { src: '', busy: false, visible: false, nextAt: 0, safeStreak: 0, segAt: 0, segBusy: false, segDone: false, slot: String(++slotSeq), emptyStreak: 0 };
     infos.set(el, i);
   }
   return i;
@@ -173,21 +175,36 @@ async function findRegions(req: Omit<RegionsRequest, 'type'>): Promise<RegionsRe
   return (await send<RegionsResponse>({ type: 'regions', ...req })) ?? { ok: false, error: 'no response' };
 }
 
-/** Finds revealing regions in a cleared image and lays soft blur spots over them. */
-async function regionalImage(img: HTMLImageElement, src: string, readable: boolean): Promise<void> {
-  let regions = regionCache.get(src);
-  if (regions === undefined) {
+function suggestive(sc?: Scores): number {
+  return sc ? sc.sexy + sc.porn + sc.hentai : 0;
+}
+
+/** Applies a regional verdict: soft spots, or the whole picture hidden. */
+function applyRegional(el: Media, v: RegionVerdict) {
+  if (v.whole) {
+    removeMask(el);
+    el.dataset.saffWhy = `${el.dataset.saffWhy ?? ''} · kadında birden çok açık bölge`.replace(/^ · /, '');
+  } else setRegions(el, v.regions);
+}
+
+/** Finds revealing regions in a cleared image. Returns null when it could not look. */
+async function regionalImage(img: HTMLImageElement, src: string, readable: boolean): Promise<RegionVerdict | null> {
+  let v = regionCache.get(src);
+  if (v === undefined) {
+    const hint = suggestive(info(img).scores);
     let res: RegionsResponse | null = null;
     if (readable) {
       const data = await segSnapshot(img, 640);
-      if (data) res = await findRegions({ source: { kind: 'data', data, key: src.startsWith('blob:') ? undefined : src } });
+      if (data) res = await findRegions({ source: { kind: 'data', data, key: src.startsWith('blob:') ? undefined : src }, suggestive: hint });
     }
-    if (!res && /^https?:/i.test(src)) res = await findRegions({ source: { kind: 'url', url: src } });
-    regions = res?.ok ? res.regions : [];
-    if (res?.ok) img.dataset.saffRegions = res.debug || '-';
-    regionCache.set(src, regions);
+    if (!res && /^https?:/i.test(src)) res = await findRegions({ source: { kind: 'url', url: src }, suggestive: hint });
+    if (!res?.ok) return null;
+    img.dataset.saffRegions = res.debug || '-';
+    v = { regions: res.regions, whole: res.whole };
+    regionCache.set(src, v);
   }
-  if (srcOf(img) === src) setRegions(img, regions);
+  if (srcOf(img) === src) applyRegional(img, v);
+  return v;
 }
 
 async function classify(source: ImageSource, priority: number): Promise<ClassifyResponse> {
@@ -222,9 +239,12 @@ function queueImage(img: HTMLImageElement) {
   if (cached && (!settings?.regional || regionCache.has(src) || verdict(cached) === 'nsfw' || (cached.skin ?? 1) < 0.03 || !wantsRegional(img))) {
     i.src = src;
     i.scores = cached;
-    const rs = regionCache.get(src);
-    if (rs && verdict(cached) === 'safe' && settings?.regional) setRegions(img, rs);
-    setState(img, verdict(cached));
+    const rv = regionCache.get(src);
+    const state = verdict(cached);
+    if (rv && state === 'safe' && settings?.regional) {
+      applyRegional(img, rv);
+      setState(img, rv.whole ? 'nsfw' : 'safe');
+    } else setState(img, state);
     return;
   }
   if (isTiny(img) || /\.svg(\?|#|$)/i.test(src) || src.startsWith('data:image/svg')) {
@@ -261,11 +281,12 @@ async function runImage(img: HTMLImageElement, src: string) {
       pageCache.set(src, res.scores);
       i.scores = res.scores;
       img.dataset.saffWhy = why(res.scores);
-      const state = verdict(res.scores);
+      let state = verdict(res.scores);
       // Keep it fully blurred until any exposed skin has been masked.
       if (state === 'safe' && !i.pinned && wantsRegional(img) && (res.scores.skin ?? 1) >= 0.03) {
-        await regionalImage(img, src, likelyReadable(img, src));
+        const rv = await regionalImage(img, src, likelyReadable(img, src));
         if (stopped || srcOf(img) !== src) return;
+        if (rv?.whole) state = 'nsfw';
       }
       if (!i.pinned) setState(img, state);
     } else if (res && !res.ok && res.error === 'busy') {
@@ -341,8 +362,13 @@ async function sampleVideo(v: HTMLVideoElement) {
       // Hide at once, but un-hide only after two clean frames in a row, so a
       // scene doesn't flicker back on a single lucky frame.
       if (v.dataset.saff !== 'nsfw' || i.safeStreak >= 2) {
-        // With regional blur, mask exposed skin before the first un-blur.
-        if (!i.segDone && !i.tainted && wantsRegional(v)) await sampleSeg(v);
+        // With regional blur, look at the frame before un-blurring: mask
+        // exposed skin, or keep it hidden when a woman shows several areas.
+        if (!i.tainted && wantsRegional(v) && (!i.segDone || v.dataset.saff === 'nsfw')) {
+          const whole = await sampleSeg(v);
+          if (stopped || i.pinned) return;
+          if (whole) return scheduleVideo(v, 400);
+        }
         if (stopped || i.pinned) return;
         setState(v, 'safe');
         i.segAt = 0;
@@ -356,26 +382,46 @@ async function sampleVideo(v: HTMLVideoElement) {
   }
 }
 
-/** Updates the regional blur of a playing video (a few times a second). */
-async function sampleSeg(v: HTMLVideoElement) {
+/**
+ * Updates the regional blur of a playing video, as often as the model allows.
+ * Spots follow the people as they move; they are only removed after a few
+ * frames in a row with nothing found (the person left the frame). Returns
+ * true when the frame should be hidden whole.
+ */
+async function sampleSeg(v: HTMLVideoElement): Promise<boolean> {
   const i = info(v);
-  if (i.segBusy) return;
+  if (i.segBusy) return v.dataset.saff === 'nsfw';
   i.segBusy = true;
   try {
     const data = await segSnapshot(v, 640);
     if (!data) {
       i.tainted = true;
-      return;
+      return false;
     }
-    const res = await findRegions({ source: { kind: 'data', data }, slot: i.slot });
-    if (stopped || !res.ok) return;
+    const res = await findRegions({ source: { kind: 'data', data }, slot: i.slot, suggestive: suggestive(i.scores) });
+    if (stopped || !res.ok) return v.dataset.saff === 'nsfw';
     i.segDone = true;
-    const show = settings?.regional && v.dataset.saff !== 'nsfw' && !i.pinned;
-    setRegions(v, show ? res.regions : []);
+    v.dataset.saffRegions = res.debug || '-';
+    if (!settings?.regional || i.pinned) {
+      setRegions(v, []);
+      return false;
+    }
+    if (res.whole) {
+      i.emptyStreak = 0;
+      i.safeStreak = 0;
+      removeMask(v);
+      setState(v, 'nsfw');
+      return true;
+    }
+    if (res.regions.length) {
+      i.emptyStreak = 0;
+      setRegions(v, res.regions);
+    } else if (++i.emptyStreak >= 3) setRegions(v, []);
+    return false;
   } finally {
     i.segBusy = false;
     // Paused: one update until the next seek/play. Playing: as fast as the model allows.
-    i.segAt = v.paused ? Infinity : performance.now() + 150;
+    i.segAt = v.paused ? Infinity : performance.now() + 30;
   }
 }
 
@@ -594,6 +640,7 @@ function applySettings(s: Settings) {
   const host = normalizeHost(location.hostname);
   const off = !s.enabled || s.disabledSites.some((site) => siteMatches(host, site));
   root.style.setProperty('--saff-blur', `${s.blur}px`);
+  setSpotStyle(s.spotScale, s.feather);
   setPaused(off);
   if (prev && prev.regional !== s.regional) {
     if (!s.regional) clearAll();
@@ -615,7 +662,9 @@ function applySettings(s: Settings) {
   if (prev && prev.sensitivity !== s.sensitivity) {
     for (const el of document.querySelectorAll<Media>('img,video')) {
       const i = infos.get(el);
-      if (i?.scores && !i.pinned) setState(el, verdict(i.scores));
+      if (!i?.scores || i.pinned) continue;
+      const state = verdict(i.scores);
+      setState(el, state === 'safe' && s.regional && regionCache.get(i.src)?.whole ? 'nsfw' : state);
     }
   }
 }
