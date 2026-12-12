@@ -1,0 +1,157 @@
+// End-to-end check: loads dist/ into Chromium, opens a test page with
+// same-origin images, cross-origin images, lazy images, an icon and a video,
+// and reports what the extension decided and how fast.
+import { createRequire } from 'node:module';
+import http from 'node:http';
+import { readFileSync, existsSync, mkdtempSync } from 'node:fs';
+import { join, resolve, extname } from 'node:path';
+import { tmpdir } from 'node:os';
+
+// Uses the project's playwright if installed, else a global one (NODE_PATH).
+const { chromium } = await import('playwright').catch(() => createRequire(import.meta.url)('playwright'));
+
+const FIX = resolve('test/fixtures');
+const EXT = resolve('dist');
+const TYPES = { '.jpg': 'image/jpeg', '.png': 'image/png', '.mp4': 'video/mp4', '.html': 'text/html' };
+
+function serve(port, routes = {}) {
+  return new Promise((ok) => {
+    const srv = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://x');
+      if (url.pathname in routes) {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        return res.end(routes[url.pathname]);
+      }
+      const file = join(FIX, url.pathname);
+      if (!file.startsWith(FIX) || !existsSync(file)) {
+        res.writeHead(404);
+        return res.end();
+      }
+      res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' });
+      res.end(readFileSync(file));
+    });
+    srv.listen(port, '127.0.0.1', () => ok(srv));
+  });
+}
+
+const A = 'http://127.0.0.1:8701';
+const B = 'http://localhost:8702'; // different origin
+const imgs = ['beach', 'sculpture', 'shop', 'summer'];
+const page = `<!doctype html><meta charset=utf-8><title>SafEkran test</title>
+<style>img,video{width:180px;margin:4px;vertical-align:top}</style>
+<h1>SafEkran test</h1>
+<img id=icon src="${A}/summer.jpg?icon" style="width:24px;height:24px">
+${imgs.map((n) => `<img id="same-${n}" src="${A}/${n}.jpg">`).join('\n')}
+${imgs.map((n) => `<img id="cross-${n}" src="${B}/${n}.jpg">`).join('\n')}
+<video id=vid src="${A}/clip.mp4" muted autoplay loop playsinline></video>
+<div style="height:4000px"></div>
+<img id=lazy src="${A}/beach.jpg?lazy">
+`;
+
+const srvA = await serve(8701, { '/': page, '/favicon.ico': '' });
+const srvB = await serve(8702);
+const ctx = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), 'saff-')), {
+  headless: true,
+  channel: 'chromium', // full Chromium in new headless mode: supports extensions
+  args: [`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`],
+});
+
+const errors = [];
+let [sw] = ctx.serviceWorkers();
+if (!sw) sw = await ctx.waitForEvent('serviceworker');
+sw.on('console', (m) => m.type() === 'error' && errors.push(`[sw] ${m.text()}`));
+
+// Wait until the dynamic content script is registered.
+for (let i = 0; i < 50; i++) {
+  const n = await sw.evaluate(async () => (await chrome.scripting.getRegisteredContentScripts()).length);
+  if (n) break;
+  await new Promise((r) => setTimeout(r, 100));
+}
+const status = await sw.evaluate(() => chrome.runtime.sendMessage({ target: 'offscreen', type: 'ping' }));
+console.log('model status:', JSON.stringify(status));
+
+const p = await ctx.newPage();
+p.on('console', (m) => m.type() === 'error' && errors.push(`[page] ${m.text()}`));
+p.on('pageerror', (e) => errors.push(`[page] ${e.message}`));
+const t0 = Date.now();
+await p.goto(A + '/');
+
+const ids = ['icon', ...imgs.map((n) => `same-${n}`), ...imgs.map((n) => `cross-${n}`)];
+await p.waitForFunction((ids) => ids.every((id) => document.getElementById(id)?.dataset.saff), ids, { timeout: 30000 });
+console.log(`all visible images decided in ${Date.now() - t0} ms (includes model warm-up)`);
+const states = await p.evaluate((ids) => ids.map((id) => [id, document.getElementById(id).dataset.saff, getComputedStyle(document.getElementById(id)).filter]), ids);
+console.table(states);
+
+await p.waitForFunction(() => document.getElementById('vid')?.dataset.saff, null, { timeout: 15000 });
+console.log('video:', await p.evaluate(() => document.getElementById('vid').dataset.saff));
+const lazy = await p.evaluate(() => [document.getElementById('lazy').dataset.saff, getComputedStyle(document.getElementById('lazy')).filter]);
+console.log('lazy (off-screen) before scroll:', lazy[0] ?? 'not analysed yet', '| filter:', lazy[1]);
+if (lazy[0] || !lazy[1].includes('blur')) errors.push('off-screen image should stay blurred and unanalysed');
+await p.evaluate(() => document.getElementById('lazy').scrollIntoView());
+await p.waitForFunction(() => document.getElementById('lazy')?.dataset.saff, null, { timeout: 10000 });
+console.log('lazy after scroll:', await p.evaluate(() => document.getElementById('lazy').dataset.saff));
+
+// Second load: everything is cached, so this measures the steady-state delay.
+const t1 = Date.now();
+await p.goto(A + '/?again'); // same image URLs, new page
+await p.waitForFunction((ids) => ids.every((id) => document.getElementById(id)?.dataset.saff), ids, { timeout: 30000 });
+console.log(`reload: all images decided in ${Date.now() - t1} ms`);
+
+// Fresh, uncached images: measure per-image latency with a warm model.
+const t2 = Date.now();
+await p.evaluate((A) => {
+  for (let i = 0; i < 12; i++) {
+    const img = document.createElement('img');
+    img.className = 'fresh';
+    img.src = `${A}/${['beach', 'sculpture', 'shop', 'summer'][i % 4]}.jpg?fresh=${i}`;
+    document.body.prepend(img);
+  }
+}, A);
+await p.waitForFunction(() => [...document.querySelectorAll('img.fresh')].every((i) => i.dataset.saff), null, { timeout: 30000 });
+console.log(`12 new uncached images decided in ${Date.now() - t2} ms`);
+
+// Scores straight from the classifier, for eyeballing accuracy.
+const scores = await sw.evaluate(async (urls) => {
+  const out = {};
+  for (const u of urls) {
+    const r = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'classify', src: u, key: '', priority: 0 });
+    out[u.split('/').pop()] = r.ok ? Object.fromEntries(Object.entries(r.scores).map(([k, v]) => [k, +v.toFixed(3)])) : r.error;
+  }
+  return out;
+}, imgs.map((n) => `${A}/${n}.jpg`));
+console.table(scores);
+
+// Alt+click toggles.
+await p.evaluate(() => window.scrollTo(0, 0));
+await p.click('#same-sculpture', { modifiers: ['Alt'] });
+console.log('after alt+click:', await p.evaluate(() => document.getElementById('same-sculpture').dataset.saff));
+await p.click('#same-sculpture', { modifiers: ['Alt'] });
+console.log('after 2nd alt+click:', await p.evaluate(() => document.getElementById('same-sculpture').dataset.saff));
+
+// Popup renders and reports the model.
+const extId = sw.url().split('/')[2];
+const pop = await ctx.newPage();
+pop.on('pageerror', (e) => errors.push(`[popup] ${e.message}`));
+await pop.setViewportSize({ width: 300, height: 480 });
+await pop.goto(`chrome-extension://${extId}/popup.html`);
+await pop.waitForFunction(() => !document.getElementById('model-status').textContent.includes('yükleniyor'), null, { timeout: 10000 });
+console.log('popup:', await pop.textContent('#model-status'));
+if (process.env.SHOT) await pop.screenshot({ path: process.env.SHOT });
+await pop.close();
+
+// Turning protection off removes the blur in open tabs.
+await sw.evaluate(() => chrome.storage.sync.set({ enabled: false }));
+await p.waitForFunction(() => document.documentElement.hasAttribute('data-saff-off'), null, { timeout: 5000 });
+const reg = await sw.evaluate(async () => (await chrome.scripting.getRegisteredContentScripts()).length);
+console.log('disabled: page off attribute set, registered scripts =', reg);
+
+const off = await ctx.newPage();
+await off.goto(A + '/');
+await off.waitForTimeout(500);
+console.log('new tab while disabled has script?', await off.evaluate(() => !!document.getElementById('icon').dataset.saff));
+
+console.log(errors.length ? `ERRORS:\n${errors.join('\n')}` : 'no console errors');
+await ctx.close();
+srvA.close();
+srvB.close();
+process.exit(errors.length ? 1 : 0);

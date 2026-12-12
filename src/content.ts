@@ -1,0 +1,535 @@
+// Content script. content.css has already blurred every <img> and <video>
+// before the first paint; this script decides which ones to un-blur.
+//
+// Work is kept small on purpose:
+//  - only images near the viewport are classified (IntersectionObserver),
+//  - tiny images (icons, avatars, spacers) are cleared without the model,
+//  - verdicts are cached per URL, in this page and in the classifier,
+//  - videos are sampled about once a second, only while visible and playing.
+
+import {
+  getSettings,
+  isUnsafe,
+  normalizeHost,
+  siteMatches,
+  type ClassifyRequest,
+  type ClassifyResponse,
+  type ImageSource,
+  type Scores,
+  type Settings,
+} from './shared';
+
+type Media = HTMLImageElement | HTMLVideoElement;
+type State = 'safe' | 'nsfw' | 'shown';
+
+interface Info {
+  /** The image URL the current verdict belongs to. */
+  src: string;
+  scores?: Scores;
+  busy: boolean;
+  visible: boolean;
+  /** Set by the context menu; the model never overrides it. */
+  pinned?: 'shown' | 'nsfw';
+  // video only
+  nextAt: number;
+  safeStreak: number;
+  tainted?: boolean;
+}
+
+const SIZE = 224;
+const MIN_SIDE = 40; // smaller images are icons/avatars: not worth a model run
+const MAX_INFLIGHT = 8;
+const VIDEO_TICK_MS = 250;
+const SHUTDOWN_EVENT = 'safekran:shutdown';
+
+// ---- One instance per frame (an extension update re-injects the script) ----
+
+document.dispatchEvent(new CustomEvent(SHUTDOWN_EVENT));
+
+let settings: Settings | null = null;
+let paused = false;
+let stopped = false;
+
+const infos = new WeakMap<Media, Info>();
+const pageCache = new Map<string, Scores>();
+const hidden = new Set<Media>();
+const visibleVideos = new Set<HTMLVideoElement>();
+const shadowStyles = new Set<HTMLStyleElement>();
+let scanned = 0;
+let inflight = 0;
+const waiting: HTMLImageElement[] = [];
+
+const root = document.documentElement;
+
+function info(el: Media): Info {
+  let i = infos.get(el);
+  if (!i) {
+    i = { src: '', busy: false, visible: false, nextAt: 0, safeStreak: 0 };
+    infos.set(el, i);
+  }
+  return i;
+}
+
+function setState(el: Media, state: State | null) {
+  if (state) el.dataset.saff = state;
+  else delete el.dataset.saff;
+  if (state === 'nsfw') hidden.add(el);
+  else hidden.delete(el);
+  reportCount();
+}
+
+let countTimer = 0;
+function reportCount() {
+  if (window !== window.top || countTimer) return;
+  countTimer = window.setTimeout(() => {
+    countTimer = 0;
+    send({ type: 'count', hidden: hidden.size });
+  }, 400);
+}
+
+function send<T>(msg: object): Promise<T | undefined> {
+  if (!chrome.runtime?.id) {
+    shutdown(); // extension was reloaded or removed; this copy is orphaned
+    return Promise.resolve(undefined);
+  }
+  return chrome.runtime.sendMessage(msg).catch(() => undefined);
+}
+
+function verdict(scores: Scores): State {
+  return isUnsafe(scores, settings?.sensitivity ?? 'medium') ? 'nsfw' : 'safe';
+}
+
+// ---- Pixel access ----
+
+function srcOf(el: Media): string {
+  return el.currentSrc || (el instanceof HTMLImageElement ? el.src : el.src) || '';
+}
+
+/** True when the page itself can read the pixels (no canvas taint). */
+function likelyReadable(el: Media, src: string): boolean {
+  if (src.startsWith('data:') || src.startsWith('blob:')) return true;
+  if (el.crossOrigin != null) return true;
+  try {
+    return new URL(src, location.href).origin === location.origin;
+  } catch {
+    return false;
+  }
+}
+
+/** Draws the element at 224x224 and returns a JPEG data URL, or null if tainted. */
+async function snapshot(el: CanvasImageSource): Promise<string | null> {
+  const canvas = new OffscreenCanvas(SIZE, SIZE);
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) return null;
+  try {
+    ctx.drawImage(el, 0, 0, SIZE, SIZE);
+    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
+    return await new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result as string);
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(blob);
+    });
+  } catch {
+    return null; // SecurityError: cross-origin pixels
+  }
+}
+
+async function classify(source: ImageSource, priority: number): Promise<ClassifyResponse> {
+  const req: ClassifyRequest = { type: 'classify', source, priority };
+  return (await send<ClassifyResponse>(req)) ?? { ok: false, error: 'no response' };
+}
+
+// ---- Images ----
+
+function isTiny(img: HTMLImageElement): boolean {
+  const nw = img.naturalWidth;
+  const nh = img.naturalHeight;
+  if (Math.min(nw, nh) < MIN_SIDE) return true;
+  const r = img.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 && r.width < MIN_SIDE && r.height < MIN_SIDE;
+}
+
+function queueImage(img: HTMLImageElement) {
+  if (paused || stopped) return;
+  const i = info(img);
+  if (i.busy || i.pinned) return;
+  if (!img.complete) return; // the load listener calls back
+  const src = srcOf(img);
+  if (!src) return;
+  if (i.src === src && img.dataset.saff) return; // already decided
+  if (img.naturalWidth === 0) {
+    // Broken or not-yet-decoded image: nothing to show, nothing to hide.
+    setState(img, 'safe');
+    return;
+  }
+  const cached = pageCache.get(src);
+  if (cached) {
+    i.src = src;
+    i.scores = cached;
+    setState(img, verdict(cached));
+    return;
+  }
+  if (isTiny(img) || /\.svg(\?|#|$)/i.test(src) || src.startsWith('data:image/svg')) {
+    i.src = src;
+    setState(img, 'safe');
+    return;
+  }
+  if (inflight >= MAX_INFLIGHT) {
+    if (!waiting.includes(img)) waiting.push(img);
+    return;
+  }
+  void runImage(img, src);
+}
+
+async function runImage(img: HTMLImageElement, src: string) {
+  const i = info(img);
+  i.busy = true;
+  inflight++;
+  try {
+    const priority = i.visible ? 0 : 1;
+    let res: ClassifyResponse | null = null;
+    if (likelyReadable(img, src)) {
+      const data = await snapshot(img);
+      // Cache same-origin results by URL too, but not blob: URLs (single use).
+      if (data) res = await classify({ kind: 'data', data, key: src.startsWith('blob:') ? undefined : src }, priority);
+    }
+    if (!res && /^https?:/i.test(src)) res = await classify({ kind: 'url', url: src }, priority);
+    if (stopped) return;
+    if (srcOf(img) !== src) return; // src changed meanwhile; a new pass follows
+
+    i.src = src;
+    scanned++;
+    if (res?.ok) {
+      pageCache.set(src, res.scores);
+      i.scores = res.scores;
+      if (!i.pinned) setState(img, verdict(res.scores));
+    } else if (res && !res.ok && res.error === 'busy') {
+      i.src = ''; // retry when it scrolls into view again
+    } else if (!i.pinned) {
+      // Could not analyse (blocked download, decode error...). On the strict
+      // setting stay hidden; otherwise don't break the page.
+      setState(img, settings?.sensitivity === 'high' ? 'nsfw' : 'safe');
+    }
+  } finally {
+    i.busy = false;
+    inflight--;
+    const next = waiting.shift();
+    if (next) queueImage(next);
+  }
+}
+
+// ---- Videos ----
+
+function scheduleVideo(v: HTMLVideoElement, delay: number) {
+  info(v).nextAt = performance.now() + delay;
+}
+
+async function sampleVideo(v: HTMLVideoElement) {
+  const i = info(v);
+  if (i.pinned) return;
+  const r = v.getBoundingClientRect();
+  if (r.width < MIN_SIDE * 2 || r.height < MIN_SIDE * 2) {
+    if (!v.dataset.saff) setState(v, 'safe');
+    scheduleVideo(v, 2000);
+    return;
+  }
+  i.busy = true;
+  try {
+    let res: ClassifyResponse | undefined;
+    if (!i.tainted) {
+      const data = await snapshot(v);
+      if (data) res = await classify({ kind: 'data', data }, 0);
+      else i.tainted = true;
+    }
+    if (i.tainted) {
+      // Cross-origin video without CORS: the only way to see its pixels is a
+      // screenshot of the tab. A screenshot of a blurred video is useless, so
+      // a video we already hid stays hidden (the menu can reveal it), and an
+      // unchecked one is shown and watched instead of blocking it forever.
+      if (v.dataset.saff === 'nsfw') return scheduleVideo(v, 3000);
+      if (!v.dataset.saff) setState(v, 'safe');
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const x = Math.max(0, r.left);
+      const y = Math.max(0, r.top);
+      const w = Math.min(vw, r.right) - x;
+      const h = Math.min(vh, r.bottom) - y;
+      if (w < MIN_SIDE || h < MIN_SIDE || window !== window.top) return scheduleVideo(v, 2000);
+      res = await classify({ kind: 'capture', rect: { x, y, w, h }, dpr: window.devicePixelRatio || 1 }, 0);
+      if (res && !res.ok && res.error === 'throttled') return scheduleVideo(v, 600);
+    }
+    if (stopped || i.pinned) return;
+    if (!res?.ok) {
+      if (!v.dataset.saff) setState(v, 'safe');
+      return scheduleVideo(v, 1500);
+    }
+    scanned++;
+    i.scores = res.scores;
+    const state = verdict(res.scores);
+    if (state === 'nsfw') {
+      i.safeStreak = 0;
+      setState(v, 'nsfw');
+    } else {
+      i.safeStreak++;
+      // Hide at once, but un-hide only after two clean frames in a row, so a
+      // scene doesn't flicker back on a single lucky frame.
+      if (v.dataset.saff !== 'nsfw' || i.safeStreak >= 2) setState(v, 'safe');
+    }
+    const s = res.scores;
+    const risky = s.porn + s.hentai + s.sexy;
+    scheduleVideo(v, state === 'nsfw' || risky > 0.3 ? 600 : risky < 0.08 ? 1500 : 1000);
+  } finally {
+    i.busy = false;
+  }
+}
+
+let videoTimer = 0;
+function videoTick() {
+  videoTimer = 0;
+  if (paused || stopped || !visibleVideos.size) return;
+  if (!document.hidden) {
+    const now = performance.now();
+    for (const v of visibleVideos) {
+      if (!v.isConnected) {
+        visibleVideos.delete(v);
+        continue;
+      }
+      const i = info(v);
+      if (i.busy || i.pinned || now < i.nextAt) continue;
+      if (v.readyState < 2) continue; // no frame yet
+      // A paused video only needs a look when its frame changes (seek/play).
+      if (v.paused && v.dataset.saff && i.nextAt !== 0) continue;
+      void sampleVideo(v);
+    }
+  }
+  videoTimer = window.setTimeout(videoTick, VIDEO_TICK_MS);
+}
+function startVideoLoop() {
+  if (!videoTimer) videoTimer = window.setTimeout(videoTick, 0);
+}
+
+function onVideoEvent(e: Event) {
+  const v = e.target;
+  if (!(v instanceof HTMLVideoElement)) return;
+  if (e.type === 'emptied') {
+    // New source: start over (hidden until the first frame is checked).
+    const i = info(v);
+    i.tainted = undefined;
+    i.safeStreak = 0;
+    if (!i.pinned) setState(v, null);
+  }
+  info(v).nextAt = 0; // check this frame now
+  startVideoLoop();
+}
+
+// ---- Discovery ----
+
+const io = new IntersectionObserver(
+  (entries) => {
+    for (const e of entries) {
+      const el = e.target as Media;
+      info(el).visible = e.isIntersecting;
+      if (el instanceof HTMLVideoElement) {
+        if (e.isIntersecting) {
+          visibleVideos.add(el);
+          startVideoLoop();
+        } else visibleVideos.delete(el);
+      } else if (e.isIntersecting) {
+        queueImage(el);
+      }
+    }
+  },
+  { rootMargin: '600px 0px' },
+);
+
+function track(el: Element) {
+  if (el instanceof HTMLImageElement || el instanceof HTMLVideoElement) {
+    if (!infos.has(el)) {
+      info(el);
+      io.observe(el);
+    }
+  }
+}
+
+function scan(node: ParentNode) {
+  node.querySelectorAll('img,video').forEach(track);
+}
+
+function onMutations(records: MutationRecord[]) {
+  for (const m of records) {
+    if (m.type === 'attributes') {
+      const el = m.target as Media;
+      // New src: hide again right now (before it loads), re-check after load.
+      const i = infos.get(el);
+      if (i && !i.pinned && srcOf(el) !== i.src) setState(el, null);
+      continue;
+    }
+    m.addedNodes.forEach((n) => {
+      if (n.nodeType !== 1) return;
+      const el = n as Element;
+      track(el);
+      if (el.firstElementChild) scan(el);
+      if (el.shadowRoot) watchShadow(el.shadowRoot);
+    });
+  }
+}
+
+const mo = new MutationObserver(onMutations);
+const MO_OPTS: MutationObserverInit = { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset'] };
+
+/** Open shadow roots don't see page CSS, so give them their own copy of the blur rule. */
+function watchShadow(sr: ShadowRoot) {
+  if (sr.querySelector('style[data-saff]')) return;
+  const style = document.createElement('style');
+  style.dataset.saff = '';
+  style.textContent =
+    'img:not([data-saff="safe"]):not([data-saff="shown"]),video:not([data-saff="safe"]):not([data-saff="shown"]){filter:blur(var(--saff-blur,28px))!important}';
+  style.disabled = paused;
+  sr.prepend(style);
+  shadowStyles.add(style);
+  scan(sr);
+  mo.observe(sr, MO_OPTS);
+}
+
+function onLoad(e: Event) {
+  const el = e.target;
+  if (el instanceof HTMLImageElement) {
+    track(el);
+    const i = info(el);
+    if (!i.pinned && i.src && srcOf(el) !== i.src) setState(el, null);
+    if (i.visible) queueImage(el);
+  }
+}
+
+function onError(e: Event) {
+  const el = e.target;
+  if (el instanceof HTMLImageElement && !info(el).pinned) setState(el, 'safe');
+}
+
+// ---- Context menu (reveal / hide one element) ----
+
+let lastContextTarget: Media | null = null;
+function onContextMenu(e: MouseEvent) {
+  const path = e.composedPath();
+  lastContextTarget = (path.find((n) => n instanceof HTMLImageElement || n instanceof HTMLVideoElement) as Media) ?? null;
+  if (!lastContextTarget) {
+    // Overlays often sit on top of the media; look underneath the pointer.
+    for (const el of document.elementsFromPoint(e.clientX, e.clientY)) {
+      if (el instanceof HTMLImageElement || el instanceof HTMLVideoElement) {
+        lastContextTarget = el;
+        break;
+      }
+    }
+  }
+}
+
+/** Alt + click toggles one image/video between shown and hidden. */
+function onClick(e: MouseEvent) {
+  if (!e.altKey || paused) return;
+  const el = e.composedPath().find((n) => n instanceof HTMLImageElement || n instanceof HTMLVideoElement) as Media | undefined;
+  if (!el) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const state = el.dataset.saff === 'safe' || el.dataset.saff === 'shown' ? 'nsfw' : 'shown';
+  info(el).pinned = state;
+  setState(el, state);
+}
+
+function findBySrc(src: string): Media | null {
+  for (const el of document.querySelectorAll<Media>('img,video')) if (srcOf(el) === src) return el;
+  return null;
+}
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (stopped) return false;
+  if (msg?.type === 'reveal' || msg?.type === 'hide') {
+    const el = lastContextTarget ?? (msg.srcUrl ? findBySrc(msg.srcUrl) : null);
+    if (el) {
+      const state = msg.type === 'reveal' ? 'shown' : 'nsfw';
+      info(el).pinned = state;
+      setState(el, state);
+    }
+    return false;
+  }
+  if (msg?.type === 'stats') {
+    sendResponse({ scanned, hidden: hidden.size });
+    return false;
+  }
+  return false;
+});
+
+// ---- Settings ----
+
+function applySettings(s: Settings) {
+  const prev = settings;
+  settings = s;
+  const host = normalizeHost(location.hostname);
+  const off = !s.enabled || s.disabledSites.some((site) => siteMatches(host, site));
+  root.style.setProperty('--saff-blur', `${s.blur}px`);
+  setPaused(off);
+  // Sensitivity changed: re-decide everything we already scored, no model run needed.
+  if (prev && prev.sensitivity !== s.sensitivity) {
+    for (const el of document.querySelectorAll<Media>('img,video')) {
+      const i = infos.get(el);
+      if (i?.scores && !i.pinned) setState(el, verdict(i.scores));
+    }
+  }
+}
+
+function setPaused(p: boolean) {
+  paused = p;
+  if (p) root.setAttribute('data-saff-off', '');
+  else root.removeAttribute('data-saff-off');
+  shadowStyles.forEach((s) => (s.disabled = p));
+  if (!p) {
+    document.querySelectorAll<HTMLImageElement>('img').forEach((img) => {
+      if (info(img).visible) queueImage(img);
+    });
+    startVideoLoop();
+  }
+}
+
+function onStorage(changes: Record<string, chrome.storage.StorageChange>, area: string) {
+  if (area !== 'sync' || !settings) return;
+  const next = { ...settings };
+  for (const [k, c] of Object.entries(changes)) (next as Record<string, unknown>)[k] = c.newValue;
+  applySettings(next);
+}
+
+// ---- Start / stop ----
+
+function shutdown() {
+  if (stopped) return;
+  stopped = true;
+  mo.disconnect();
+  io.disconnect();
+  clearTimeout(videoTimer);
+  document.removeEventListener('load', onLoad, true);
+  document.removeEventListener('error', onError, true);
+  document.removeEventListener('contextmenu', onContextMenu, true);
+  document.removeEventListener('click', onClick, true);
+  document.removeEventListener(SHUTDOWN_EVENT, shutdown);
+  for (const t of ['loadeddata', 'seeked', 'playing', 'emptied']) document.removeEventListener(t, onVideoEvent, true);
+  try {
+    chrome.storage.onChanged.removeListener(onStorage);
+  } catch {
+    // ignored: the extension context is already gone
+  }
+}
+
+function start() {
+  if (!root) return;
+  document.addEventListener(SHUTDOWN_EVENT, shutdown);
+  document.addEventListener('load', onLoad, true);
+  document.addEventListener('error', onError, true);
+  document.addEventListener('contextmenu', onContextMenu, true);
+  document.addEventListener('click', onClick, true);
+  for (const t of ['loadeddata', 'seeked', 'playing', 'emptied']) document.addEventListener(t, onVideoEvent, true);
+  mo.observe(document, MO_OPTS);
+  scan(document);
+  chrome.storage.onChanged.addListener(onStorage);
+  getSettings().then(applySettings, () => {});
+}
+
+start();
