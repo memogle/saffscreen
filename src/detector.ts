@@ -9,7 +9,7 @@
 //    a FEMALE_BREAST_COVERED box but no skin there, so nothing is blurred.
 
 import * as ort from 'onnxruntime-web/webgpu';
-import { skinMap } from './segmenter';
+import { skinMap, type SkinMap } from './segmenter';
 import type { Region } from './shared';
 
 const INPUT = 640;
@@ -48,7 +48,7 @@ interface Det {
 const EXPLICIT: Partial<Record<Label, number>> = {
   FEMALE_BREAST_EXPOSED: 0.4,
   FEMALE_GENITALIA_EXPOSED: 0.4,
-  BUTTOCKS_EXPOSED: 0.5,
+  BUTTOCKS_EXPOSED: 0.4,
   ANUS_EXPOSED: 0.4,
 };
 
@@ -151,12 +151,31 @@ function grow(d: Det, left: number, top: number, right: number, bottom: number):
   return { ...d, x: d.x - d.w * left, y: d.y - d.h * top, w: d.w * (1 + left + right), h: d.h * (1 + top + bottom) };
 }
 
+/** Long-hair share (see longHair) a face needs to count as a woman's. */
+const MIN_HAIR = 0.06;
+
+function dist(a: Det, b: Det): number {
+  return Math.hypot(a.x + a.w / 2 - b.x - b.w / 2, a.y + a.h / 2 - b.y - b.h / 2);
+}
+
 function near(a: Det, b: Det, factor: number): boolean {
   const ax = a.x + a.w / 2;
   const ay = a.y + a.h / 2;
   const bx = b.x + b.w / 2;
   const by = b.y + b.h / 2;
   return Math.hypot(ax - bx, ay - by) < factor * Math.max(a.w, a.h, b.w, b.h);
+}
+
+/**
+ * Long hair below the chin, beside the neck: the strongest "this is a woman"
+ * cue we have, since NudeNet's face gender is unreliable on men.
+ */
+function longHair(skin: SkinMap, f: Det, W: number, H: number): number {
+  const y0 = (f.y + 0.75 * f.h) / H;
+  const y1 = (f.y + 1.8 * f.h) / H;
+  const left = skin.hair((f.x - 0.6 * f.w) / W, y0, (f.x + 0.2 * f.w) / W, y1);
+  const right = skin.hair((f.x + 0.8 * f.w) / W, y0, (f.x + 1.6 * f.w) / W, y1);
+  return Math.max(left, right);
 }
 
 /** Returns normalized (0..1) ellipses to blur, or [] when nothing is revealing. */
@@ -176,30 +195,26 @@ export async function revealingRegions(bmp: ImageBitmap): Promise<{ regions: Reg
   }
 
   const breasts = dets.filter((d) => d.label === 'FEMALE_BREAST_COVERED' && d.score >= 0.35);
-  const female = breasts.length > 0 || dets.some((d) => d.label === 'FEMALE_BREAST_EXPOSED' && d.score >= 0.4);
+  const faces = dets.filter((d) => (d.label === 'FACE_FEMALE' || d.label === 'FACE_MALE') && d.score >= 0.3);
+  const anyMale = dets.some((d) => (d.label === 'MALE_BREAST_EXPOSED' || d.label === 'MALE_GENITALIA_EXPOSED') && d.score >= 0.4);
   const candidates: { det: Det; area: Det; minSkin: number }[] = [];
   // Cleavage, bra, bikini top, strappy or sleeveless top: bare skin on and above the chest.
   for (const b of breasts) candidates.push({ det: grow(b, 0.25, 0.6, 0.25, 0.1), area: grow(b, 0.1, 0.6, 0.1, 0), minSkin: 0.2 });
-  if (female) {
-    for (const d of dets) {
-      // Bare midriff (crop tops, bikinis) and bare armpits/shoulders (sleeveless), on a woman.
-      if (d.label === 'BELLY_EXPOSED' && d.score >= 0.5 && breasts.some((b) => near(b, d, 2.5)))
-        candidates.push({ det: grow(d, 0.2, 0.2, 0.2, 0.2), area: d, minSkin: 0.3 });
-      if (d.label === 'ARMPITS_EXPOSED' && d.score >= 0.45 && breasts.some((b) => near(b, d, 2.5)))
-        candidates.push({ det: grow(d, 0.5, 0.6, 0.5, 0.3), area: grow(d, 0.3, 0.6, 0.3, 0), minSkin: 0.25 });
-      // Swimwear / underwear bottoms: covered, with lots of bare skin around.
-      if ((d.label === 'BUTTOCKS_COVERED' || d.label === 'FEMALE_GENITALIA_COVERED') && d.score >= 0.5)
-        candidates.push({ det: grow(d, 0.3, 0.2, 0.3, 0.3), area: grow(d, 0.3, 0, 0.3, 0.5), minSkin: 0.35 });
-    }
+  for (const d of dets) {
+    // Bare midriff (crop tops, bikinis) and bare armpits/shoulders (sleeveless) next to a chest box.
+    if (d.label === 'BELLY_EXPOSED' && d.score >= 0.5 && breasts.some((b) => near(b, d, 2.5)))
+      candidates.push({ det: grow(d, 0.2, 0.2, 0.2, 0.2), area: d, minSkin: 0.3 });
+    if (d.label === 'ARMPITS_EXPOSED' && d.score >= 0.45 && breasts.some((b) => near(b, d, 2.5)))
+      candidates.push({ det: grow(d, 0.5, 0.6, 0.5, 0.3), area: grow(d, 0.3, 0.6, 0.3, 0), minSkin: 0.25 });
+    // Lingerie / swimwear bottoms: covered, with lots of bare skin around (also faceless product shots).
+    if ((d.label === 'BUTTOCKS_COVERED' || d.label === 'FEMALE_GENITALIA_COVERED') && d.score >= 0.5 && !anyMale)
+      candidates.push({ det: grow(d, 0.3, 0.2, 0.3, 0.3), area: grow(d, 0.3, 0, 0.3, 0.5), minSkin: 0.35 });
   }
-
-  // Sleeveless or strappy top with no chest box: a clearly female face with a
-  // bare armpit next to it. Blur the shoulders and upper chest under the face.
+  // Sleeveless or strappy top with no chest box: a female face with a bare
+  // armpit next to it. Blur the shoulders and upper chest under the face.
   if (!breasts.length) {
-    const males = dets.filter((d) => d.label === 'FACE_MALE' && d.score >= 0.3);
-    for (const f of dets) {
-      if (f.label !== 'FACE_FEMALE' || f.score < 0.72) continue;
-      if (males.some((m) => m.score >= f.score - 0.1 && near(m, f, 0.5))) continue;
+    for (const f of faces) {
+      if (f.label !== 'FACE_FEMALE' || f.score < 0.6) continue;
       const pit = dets.find((d) => d.label === 'ARMPITS_EXPOSED' && d.score >= 0.5 && near(f, d, 3));
       if (!pit) continue;
       const zone: Det = { ...f, x: f.x + f.w / 2 - 1.4 * f.w, y: f.y + f.h * 0.9, w: 2.8 * f.w, h: 1.7 * f.h };
@@ -209,10 +224,22 @@ export async function revealingRegions(bmp: ImageBitmap): Promise<{ regions: Reg
 
   if (candidates.length) {
     const skin = await skinMap(bmp);
+    const hair = new Map(faces.map((f) => [f, longHair(skin, f, W, H)]));
     for (const c of candidates) {
       const share = skin.share(c.area.x / W, c.area.y / H, (c.area.x + c.area.w) / W, (c.area.y + c.area.h) / H);
-      notes.push(`${c.det.label} ${c.det.score.toFixed(2)} ten ${(share * 100).toFixed(0)}%`);
-      if (share >= c.minSkin) picked.push(c.det);
+      // Gender gate. NudeNet calls many men "female", so the face it belongs
+      // to must also have long hair falling below the chin. A body with no
+      // face in view (product shots) is judged by the body boxes alone.
+      const face = faces
+        .filter((f) => near(f, c.det, 4))
+        .sort((p, q) => dist(p, c.det) - dist(q, c.det))[0];
+      const h = face ? hair.get(face)! : -1;
+      const woman = !face || (face.label === 'FACE_FEMALE' && h >= MIN_HAIR);
+      notes.push(
+        `${c.det.label} ${c.det.score.toFixed(2)} ten ${(share * 100).toFixed(0)}%` +
+          (face ? ` yüz ${face.label === 'FACE_FEMALE' ? 'K' : 'E'} saç ${(h * 100).toFixed(0)}%` : ' yüz yok'),
+      );
+      if (woman && share >= c.minSkin) picked.push(c.det);
     }
   }
 
@@ -222,7 +249,8 @@ export async function revealingRegions(bmp: ImageBitmap): Promise<{ regions: Reg
     w: Math.min(1, (d.x + d.w) / W) - Math.max(0, d.x / W),
     h: Math.min(1, (d.y + d.h) / H) - Math.max(0, d.y / H),
   }));
-  return { regions: mergeRegions(regions), debug: notes.join(' | ') };
+  const raw = dets.map((d) => `${d.label.toLowerCase()} ${d.score.toFixed(2)}`).join(', ');
+  return { regions: mergeRegions(regions), debug: [...notes, raw && `ham: ${raw}`].filter(Boolean).join(' | ') };
 }
 
 /** Merge heavily overlapping ellipses so one person gets one soft patch. */

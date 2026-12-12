@@ -40,7 +40,10 @@ export function getSegmenter(): Promise<ImageSegmenter> {
 export interface SkinMap {
   /** Share of body-skin pixels inside a normalized rectangle (0..1 coordinates). */
   share(x0: number, y0: number, x1: number, y1: number): number;
+  /** Share of hair pixels inside a normalized rectangle. */
+  hair(x0: number, y0: number, x1: number, y1: number): number;
 }
+const HAIR = 1;
 
 export async function skinMap(bmp: ImageBitmap): Promise<SkinMap> {
   const seg = await getSegmenter();
@@ -49,19 +52,23 @@ export async function skinMap(bmp: ImageBitmap): Promise<SkinMap> {
   const w = cat.width;
   const h = cat.height;
   const src = cat.getAsUint8Array();
-  // Summed-area table of skin pixels, so each region query is O(1).
-  const sat = new Uint32Array((w + 1) * (h + 1));
-  for (let y = 0; y < h; y++) {
-    let row = 0;
-    for (let x = 0; x < w; x++) {
-      row += src[y * w + x] === BODY_SKIN ? 1 : 0;
-      sat[(y + 1) * (w + 1) + x + 1] = sat[y * (w + 1) + x + 1] + row;
+  // Summed-area tables of skin and hair pixels, so each region query is O(1).
+  const table = (cls: number) => {
+    const sat = new Uint32Array((w + 1) * (h + 1));
+    for (let y = 0; y < h; y++) {
+      let row = 0;
+      for (let x = 0; x < w; x++) {
+        row += src[y * w + x] === cls ? 1 : 0;
+        sat[(y + 1) * (w + 1) + x + 1] = sat[y * (w + 1) + x + 1] + row;
+      }
     }
-  }
+    return sat;
+  };
+  const skin = table(BODY_SKIN);
+  const hair = table(HAIR);
   cat.close();
   result.close();
-  return {
-    share(x0, y0, x1, y1) {
+  const query = (sat: Uint32Array, x0: number, y0: number, x1: number, y1: number) => {
       const ax = Math.max(0, Math.min(w, Math.round(x0 * w)));
       const bx = Math.max(0, Math.min(w, Math.round(x1 * w)));
       const ay = Math.max(0, Math.min(h, Math.round(y0 * h)));
@@ -70,6 +77,9 @@ export async function skinMap(bmp: ImageBitmap): Promise<SkinMap> {
       if (area <= 0) return 0;
       const sum = sat[by * (w + 1) + bx] - sat[ay * (w + 1) + bx] - sat[by * (w + 1) + ax] + sat[ay * (w + 1) + ax];
       return sum / area;
-    },
+  };
+  return {
+    share: (x0, y0, x1, y1) => query(skin, x0, y0, x1, y1),
+    hair: (x0, y0, x1, y1) => query(hair, x0, y0, x1, y1),
   };
 }

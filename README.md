@@ -10,7 +10,7 @@ Görseller cihazınızda çalışan yapay zekâ modelleriyle (NSFWJS MobileNetV2
 2. Ekrana yakın olan görseller modele gönderilir. Temiz çıkanların bulanıklığı kalkar, müstehcen olanlar bulanık kalır.
 3. Videolarda, video oynarken ve ekrandayken saniyede yaklaşık bir kare incelenir. Uygunsuz bir kare görüldüğü an video bulanıklaşır; iki temiz kare üst üste gelince açılır.
 
-4. **Bölgesel kapatma** (varsayılan açık): temiz çıkan görsel ve videolarda bir vücut bölgesi dedektörü (NudeNet) kadınlara özgü bölgeleri arar. Yalnızca gerçekten açık durumlarda (göğüs dekoltesi, sütyen/bikini üstü, askılı ya da sıfır kollu üst, açık karın, mayo) o bölgeye yaklaşık, kenarları yumuşak bir bulanıklık konur. Bir bölgenin "açık" sayılması için çevresinde gerçekten çıplak ten olması gerekir; bunu MediaPipe ten bölütleyici ölçer. Erkekler, kapalı giyinmiş kadınlar ve sadece yüz/el görünen kareler kapatılmaz. Yama görselin hemen yanına eklenir, sayfanın düğme ve ikonlarının altında kalır, tıklamaları engellemez.
+4. **Bölgesel kapatma** (varsayılan açık): temiz çıkan görsel ve videolarda bir vücut bölgesi dedektörü (NudeNet) kadınlara özgü bölgeleri arar. Yalnızca gerçekten açık durumlarda (göğüs dekoltesi, sütyen/bikini üstü, askılı ya da sıfır kollu üst, açık karın, mayo) o bölgeye yaklaşık, kenarları yumuşak bir bulanıklık konur. Bir bölgenin "açık" sayılması için çevresinde gerçekten çıplak ten olması gerekir; bunu MediaPipe ten bölütleyici ölçer. Dedektörün yüz cinsiyeti erkeklerde sık yanıldığı için, bir bölgenin kapatılması için ait olduğu yüzün çenesinin altına inen uzun saçı olması da gerekir (yüzü görünmeyen ürün fotoğrafları yalnızca vücut bölgelerine göre değerlendirilir). Erkekler, kapalı giyinmiş kadınlar ve sadece yüz/el görünen kareler kapatılmaz. Yama görselin hemen yanına eklenir, sayfanın düğme ve ikonlarının altında kalır, tıklamaları engellemez.
 
 Hızlı kalması için:
 
@@ -74,7 +74,7 @@ scripts/           derleme, modeli npm paketinden çıkarma, uçtan uca test
 - CSS arka plan görselleri (`background-image`) ve `<canvas>` ile çizilen içerik şimdilik incelenmez.
 - Kaynağı başka bir siteden gelen ve CORS izni olmayan videolarda kare okunamadığı için sekmenin ekran görüntüsü kullanılır (saniyede en fazla bir). Bu tür videolar ilk karede bulanık başlamaz.
 - Bir görselin neden gizlendiğini görmek için öğeyi Geliştirici Araçları'nda inceleyin: `data-saff-why` özelliği modelin puanlarını gösterir.
-- Bölgesel kapatma yüzü görünmeyen kareleri (sadece bacak, ayakkabı reklamı gibi) ve uzaktan çekilmiş küçük insanları çoğu zaman kaçırır. Kısa etek / sadece açık bacak bu modda kapatılmaz.
+- Bölgesel kapatma yüzü görünmeyen kareleri (sadece bacak, ayakkabı reklamı gibi) ve uzaktan çekilmiş küçük insanları çoğu zaman kaçırır. Kısa etek / sadece açık bacak bu modda kapatılmaz. Kısa saçlı ya da saçını toplamış kadınlarda askılı/dekolte bölgesi kaçabilir.
 - Ekran kartı yoksa dedektör görsel başına ~0,3–0,6 sn sürer; temiz görseller o süre boyunca bulanık bekler. WebGPU olan bilgisayarlarda çok daha hızlıdır.
 - Model mükemmel değildir; yanlış pozitif/negatif olabilir. Tek tek düzeltmek için Alt + tık kullanılabilir.
 
