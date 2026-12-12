@@ -2,6 +2,7 @@
 // document), so it has WebGL for fast inference and can fetch cross-origin
 // images with the extension's host permission. Nothing leaves the device.
 
+import './quiet-logs';
 import * as tf from '@tensorflow/tfjs-core';
 import '@tensorflow/tfjs-backend-webgl';
 import '@tensorflow/tfjs-backend-cpu';
