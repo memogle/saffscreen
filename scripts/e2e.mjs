@@ -174,6 +174,18 @@ console.log('shadow root inside an appended wrapper:', await off.evaluate(() => 
 await off.waitForFunction(() => document.getElementById('host2').shadowRoot?.getElementById('sh2')?.dataset.saff, null, { timeout: 10000 });
 console.log('shadow root attached later:', await off.evaluate(() => document.getElementById('host2').shadowRoot.getElementById('sh2').dataset.saff));
 
+// Custom elements with closed roots, and SVG, must not throw (YouTube-like DOM).
+await off.evaluate((A) => {
+  customElements.define('x-card', class extends HTMLElement {
+    constructor() { super(); const r = this.attachShadow({ mode: 'closed' }); (window.__roots ??= []).push(r); r.innerHTML = `<img id=sh3 src="${A}/shop.jpg?sh3" style="width:150px">`; }
+  });
+  const box = document.createElement('div');
+  box.innerHTML = '<svg width=20 height=20><g><path d="M0 0h10v10z"/></g></svg><x-card></x-card><x-card></x-card>';
+  document.body.prepend(box);
+}, A);
+await off.waitForFunction(() => window.__roots?.length === 2 && window.__roots.every((r) => r.getElementById('sh3')?.dataset.saff), null, { timeout: 10000 });
+console.log('closed shadow roots in custom elements:', await off.evaluate(() => window.__roots.map((r) => r.getElementById('sh3').dataset.saff).join(',')));
+
 // src swapped while the first classification is still running.
 await off.evaluate((A) => {
   const img = document.createElement('img');

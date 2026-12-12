@@ -356,8 +356,15 @@ function track(el: Element) {
 }
 
 function shadowOf(el: Element): ShadowRoot | null {
-  // chrome.dom also reaches closed shadow roots.
-  return chrome.dom?.openOrClosedShadowRoot?.(el as HTMLElement) ?? el.shadowRoot;
+  if (el.shadowRoot) return el.shadowRoot;
+  // chrome.dom also reaches closed shadow roots, but it only accepts HTML
+  // elements (SVG etc. throw) and throws on some others, so guard it.
+  if (!(el instanceof HTMLElement) || !chrome.dom?.openOrClosedShadowRoot) return null;
+  try {
+    return (chrome.dom.openOrClosedShadowRoot(el) as ShadowRoot | null) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function scan(node: ParentNode) {
@@ -365,7 +372,7 @@ function scan(node: ParentNode) {
   // Components with their own (already populated) shadow roots inside this subtree.
   const walker = document.createTreeWalker(node as Node, NodeFilter.SHOW_ELEMENT);
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    const sr = shadowOf(n as Element);
+    const sr = (n as Element).shadowRoot; // closed roots arrive via the attachShadow hook
     if (sr) watchShadow(sr);
   }
 }
@@ -383,8 +390,7 @@ function onMutations(records: MutationRecord[]) {
       if (n.nodeType !== 1) return;
       const el = n as Element;
       track(el);
-      const sr = shadowOf(el);
-      if (sr) watchShadow(sr);
+      if (el.shadowRoot) watchShadow(el.shadowRoot);
       if (el.firstElementChild) scan(el);
     });
   }
