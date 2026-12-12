@@ -1,6 +1,6 @@
 {
   "name": "safekran",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "SafEkran: cihaz içi yapay zekâ ile müstehcen görselleri anında bulanıklaştıran Chrome eklentisi (Manifest V3).",
   "type": "module",
@@ -12,6 +12,7 @@
     "test": "node scripts/e2e.mjs"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "^0.10.21",
     "@tensorflow/tfjs-backend-cpu": "4.22.0",
     "@tensorflow/tfjs-backend-wasm": "^4.22.0",
     "@tensorflow/tfjs-backend-webgl": "4.22.0",

@@ -5,7 +5,7 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 const HELP: Record<Sensitivity, string> = {
   low: 'Yalnızca açıkça müstehcen görseller gizlenir.',
   medium: 'Müstehcen ve belirgin şekilde açık/kışkırtıcı görseller gizlenir. Önerilen.',
-  high: 'Mayo, iç çamaşırı ve şüpheli her şey gizlenir; incelenemeyen görseller de gizli kalır.',
+  high: 'Mayo, iç çamaşırı ve şüpheli her şey gizlenir.',
 };
 
 let settings: Settings;

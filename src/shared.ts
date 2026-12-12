@@ -30,6 +30,10 @@ export interface Scores {
   neutral: number;
   porn: number;
   sexy: number;
+  /** Share of skin-coloured pixels (0..1); -1 when not measured. */
+  skin?: number;
+  /** The image is (nearly) black and white, so skin colour says nothing. */
+  gray?: boolean;
 }
 
 export const CLASS_ORDER = ['drawing', 'hentai', 'neutral', 'porn', 'sexy'] as const;
@@ -40,6 +44,10 @@ export const CLASS_ORDER = ['drawing', 'hentai', 'neutral', 'porn', 'sexy'] as c
  */
 export function isUnsafe(s: Scores, level: Sensitivity): boolean {
   const explicit = s.porn + s.hentai;
+  // Nudity needs visible skin. Pink products, food or sunsets can fool the
+  // model; if a colour image has almost no skin tones, only a very confident
+  // explicit score still hides it.
+  if (s.skin != null && s.skin >= 0 && !s.gray && s.skin < 0.04 && explicit < 0.8) return false;
   switch (level) {
     case 'low':
       return explicit >= 0.7;

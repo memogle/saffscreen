@@ -100,6 +100,12 @@ function verdict(scores: Scores): State {
   return isUnsafe(scores, settings?.sensitivity ?? 'medium') ? 'nsfw' : 'safe';
 }
 
+/** Short, human-readable reason, kept on the element for troubleshooting (DevTools). */
+function why(s: Scores): string {
+  const pct = (v: number) => Math.round(v * 100);
+  return `müstehcen ${pct(s.porn + s.hentai)}% · açık ${pct(s.sexy)}% · ten ${s.skin != null && s.skin >= 0 ? pct(s.skin) + '%' : '?'}`;
+}
+
 // ---- Pixel access ----
 
 function srcOf(el: Media): string {
@@ -204,13 +210,14 @@ async function runImage(img: HTMLImageElement, src: string) {
     if (res?.ok) {
       pageCache.set(src, res.scores);
       i.scores = res.scores;
+      img.dataset.saffWhy = why(res.scores);
       if (!i.pinned) setState(img, verdict(res.scores));
     } else if (res && !res.ok && res.error === 'busy') {
       i.src = ''; // retry when it scrolls into view again
     } else if (!i.pinned) {
-      // Could not analyse (blocked download, decode error...). On the strict
-      // setting stay hidden; otherwise don't break the page.
-      setState(img, settings?.sensitivity === 'high' ? 'nsfw' : 'safe');
+      // Could not analyse (blocked download, decode error...): don't break the page.
+      setState(img, 'safe');
+      img.dataset.saffWhy = `incelenemedi: ${res && !res.ok ? res.error : 'yanıt yok'}`;
     }
   } finally {
     i.busy = false;

@@ -115,7 +115,7 @@ const scores = await sw.evaluate(async (urls) => {
   const out = {};
   for (const u of urls) {
     const r = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'classify', src: u, key: '', priority: 0 });
-    out[u.split('/').pop()] = r.ok ? Object.fromEntries(Object.entries(r.scores).map(([k, v]) => [k, +v.toFixed(3)])) : r.error;
+    out[u.split('/').pop()] = r.ok ? Object.fromEntries(Object.entries(r.scores).map(([k, v]) => [k, typeof v === "number" ? +v.toFixed(3) : v])) : r.error;
   }
   return out;
 }, imgs.map((n) => `${A}/${n}.jpg`));

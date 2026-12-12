@@ -18,7 +18,7 @@ const CACHE_LIMIT = 4000;
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_BYTES = 20 * 1024 * 1024;
 
-const SAFE: Scores = { drawing: 0, hentai: 0, neutral: 1, porn: 0, sexy: 0 };
+const SAFE: Scores = { drawing: 0, hentai: 0, neutral: 1, porn: 0, sexy: 0, skin: 0 };
 
 let modelPromise: Promise<GraphModel> | null = null;
 
@@ -135,6 +135,30 @@ async function decode(job: OffscreenClassify): Promise<ImageBitmap | 'skip'> {
   return createImageBitmap(blob, opts);
 }
 
+// ---- Skin-tone share (a cheap sanity check on the model's verdict) ----
+
+const probe = new OffscreenCanvas(64, 64);
+const probeCtx = probe.getContext('2d', { willReadFrequently: true })!;
+
+function skinStats(bmp: ImageBitmap): { skin: number; gray: boolean } {
+  probeCtx.drawImage(bmp, 0, 0, 64, 64);
+  const d = probeCtx.getImageData(0, 0, 64, 64).data;
+  let skin = 0;
+  let chroma = 0;
+  const n = d.length / 4;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i];
+    const g = d[i + 1];
+    const b = d[i + 2];
+    const y = 0.299 * r + 0.587 * g + 0.114 * b;
+    const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    chroma += Math.abs(cb - 128) + Math.abs(cr - 128);
+    if (y > 40 && cb >= 77 && cb <= 127 && cr >= 133 && cr <= 173) skin++;
+  }
+  return { skin: skin / n, gray: chroma / n < 8 };
+}
+
 // ---- Batched inference queue ----
 
 interface Job {
@@ -215,6 +239,7 @@ async function runBatch(batch: Job[]) {
   });
   if (!ready.length) return;
 
+  const stats = ready.map((r) => skinStats(r.bmp));
   const padded = batchSizes.find((n) => n >= ready.length) ?? ready.length;
   let probs: Float32Array;
   try {
@@ -234,7 +259,7 @@ async function runBatch(batch: Job[]) {
   }
 
   ready.forEach((r, i) => {
-    const s = {} as Scores;
+    const s = { ...stats[i] } as Scores;
     CLASS_ORDER.forEach((c, k) => (s[c] = probs[i * CLASS_ORDER.length + k]));
     if (r.job.req.key) cacheSet(r.job.req.key, s);
     r.job.resolve({ ok: true, scores: s });

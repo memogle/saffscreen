@@ -31,7 +31,7 @@ Hassasiyet seviyeleri:
 | --- | --- |
 | Düşük | Yalnızca açıkça müstehcen görseller |
 | Orta (önerilen) | Müstehcen ve belirgin şekilde kışkırtıcı görseller |
-| Yüksek | Mayo, iç çamaşırı ve şüpheli her şey; incelenemeyen görseller de gizli kalır |
+| Yüksek | Mayo, iç çamaşırı ve şüpheli her şey |
 
 ## Kurulum (geliştirici modu)
 
@@ -68,6 +68,7 @@ scripts/           derleme, modeli npm paketinden çıkarma, uçtan uca test
 
 - CSS arka plan görselleri (`background-image`) ve `<canvas>` ile çizilen içerik şimdilik incelenmez.
 - Kaynağı başka bir siteden gelen ve CORS izni olmayan videolarda kare okunamadığı için sekmenin ekran görüntüsü kullanılır (saniyede en fazla bir). Bu tür videolar ilk karede bulanık başlamaz.
+- Bir görselin neden gizlendiğini görmek için öğeyi Geliştirici Araçları'nda inceleyin: `data-saff-why` özelliği modelin puanlarını gösterir.
 - Model mükemmel değildir; yanlış pozitif/negatif olabilir. Tek tek düzeltmek için Alt + tık kullanılabilir.
 
 ## Lisanslar
