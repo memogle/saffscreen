@@ -4,6 +4,8 @@
 import {
   DEFAULT_SETTINGS,
   getSettings,
+  normalizeHost,
+  siteMatches,
   type ClassifyRequest,
   type ClassifyResponse,
   type OffscreenClassify,
@@ -11,6 +13,7 @@ import {
 } from './shared';
 
 const SCRIPT_ID = 'safekran';
+const HOOK_ID = 'safekran-shadow-hook';
 const OFFSCREEN_URL = 'offscreen.html';
 /** Chrome allows 2 captureVisibleTab calls per second; stay well under. */
 const CAPTURE_INTERVAL_MS = 1100;
@@ -27,38 +30,49 @@ function sitePatterns(site: string): string[] {
 
 let syncChain: Promise<void> = Promise.resolve();
 function syncContentScripts(s: Settings): Promise<void> {
-  syncChain = syncChain.then(async () => {
-    const existing = await chrome.scripting.getRegisteredContentScripts({ ids: [SCRIPT_ID] });
-    if (!s.enabled) {
-      if (existing.length) await chrome.scripting.unregisterContentScripts({ ids: [SCRIPT_ID] });
-      return;
-    }
-    const script: chrome.scripting.RegisteredContentScript = {
-      id: SCRIPT_ID,
-      js: ['content.js'],
-      css: ['content.css'],
-      matches: ['<all_urls>'],
-      excludeMatches: s.disabledSites.flatMap(sitePatterns),
-      runAt: 'document_start',
-      allFrames: true,
-      matchOriginAsFallback: true,
-      persistAcrossSessions: true,
-    };
-    if (existing.length) await chrome.scripting.updateContentScripts([script]);
-    else await chrome.scripting.registerContentScripts([script]);
-  }).catch((e) => console.error('[SafEkran] content script sync failed', e));
+  syncChain = syncChain
+    .then(async () => {
+      const ids = [SCRIPT_ID, HOOK_ID];
+      const existing = await chrome.scripting.getRegisteredContentScripts({ ids });
+      if (existing.length) await chrome.scripting.unregisterContentScripts({ ids: existing.map((e) => e.id) });
+      if (!s.enabled) return;
+      const common = {
+        matches: ['<all_urls>'],
+        excludeMatches: s.disabledSites.flatMap(sitePatterns),
+        runAt: 'document_start' as const,
+        allFrames: true,
+        matchOriginAsFallback: true,
+        persistAcrossSessions: true,
+      };
+      await chrome.scripting.registerContentScripts([
+        { id: HOOK_ID, js: ['shadow-hook.js'], world: 'MAIN', ...common },
+        { id: SCRIPT_ID, js: ['content.js'], css: ['content.css'], ...common },
+      ]);
+    })
+    .catch((e) => console.error('[SafEkran] content script sync failed', e));
   return syncChain;
 }
 
-/** Inject into tabs that were already open when the extension was installed. */
-async function injectIntoOpenTabs() {
+/**
+ * Inject into open tabs that don't have a running copy yet: tabs open at
+ * install time, or opened while protection was off for them. Registered
+ * scripts only reach pages loaded after registration.
+ */
+async function injectIntoOpenTabs(s: Settings) {
+  if (!s.enabled) return;
   const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
   await Promise.all(
     tabs.map(async (tab) => {
-      if (tab.id == null) return;
+      if (tab.id == null || !tab.url) return;
+      const host = normalizeHost(new URL(tab.url).hostname);
+      if (s.disabledSites.some((site) => siteMatches(host, site))) return;
+      const running = await chrome.tabs.sendMessage(tab.id, { type: 'stats' }, { frameId: 0 }).catch(() => undefined);
+      if (running) return; // its own storage listener already picked up the change
       try {
-        await chrome.scripting.insertCSS({ target: { tabId: tab.id, allFrames: true }, files: ['content.css'] });
-        await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: ['content.js'] });
+        const target = { tabId: tab.id, allFrames: true };
+        await chrome.scripting.insertCSS({ target, files: ['content.css'] });
+        await chrome.scripting.executeScript({ target, files: ['shadow-hook.js'], world: 'MAIN' });
+        await chrome.scripting.executeScript({ target, files: ['content.js'] });
       } catch {
         // ignored: chrome:// pages, the Web Store and similar can't be scripted
       }
@@ -187,7 +201,7 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   await syncContentScripts(s);
   await chrome.action.setBadgeBackgroundColor({ color: '#7c3aed' });
   void ensureOffscreen();
-  if (reason === 'install' || reason === 'update') await injectIntoOpenTabs();
+  if (reason === 'install' || reason === 'update') await injectIntoOpenTabs(s);
 });
 
 chrome.runtime.onStartup.addListener(async () => {
@@ -197,5 +211,7 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== 'sync' || !(changes.enabled || changes.disabledSites)) return;
-  await syncContentScripts(await getSettings());
+  const s = await getSettings();
+  await syncContentScripts(s);
+  await injectIntoOpenTabs(s);
 });

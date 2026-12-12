@@ -41,6 +41,7 @@ const MIN_SIDE = 40; // smaller images are icons/avatars: not worth a model run
 const MAX_INFLIGHT = 8;
 const VIDEO_TICK_MS = 250;
 const SHUTDOWN_EVENT = 'safekran:shutdown';
+const SHADOW_EVENT = 'safekran:shadow';
 
 // ---- One instance per frame (an extension update re-injects the script) ----
 
@@ -214,6 +215,8 @@ async function runImage(img: HTMLImageElement, src: string) {
   } finally {
     i.busy = false;
     inflight--;
+    // The src changed while we were busy: its load event was ignored, so run again.
+    if (!stopped && i.visible && img.complete && srcOf(img) !== src) queueImage(img);
     const next = waiting.shift();
     if (next) queueImage(next);
   }
@@ -352,8 +355,19 @@ function track(el: Element) {
   }
 }
 
+function shadowOf(el: Element): ShadowRoot | null {
+  // chrome.dom also reaches closed shadow roots.
+  return chrome.dom?.openOrClosedShadowRoot?.(el as HTMLElement) ?? el.shadowRoot;
+}
+
 function scan(node: ParentNode) {
   node.querySelectorAll('img,video').forEach(track);
+  // Components with their own (already populated) shadow roots inside this subtree.
+  const walker = document.createTreeWalker(node as Node, NodeFilter.SHOW_ELEMENT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const sr = shadowOf(n as Element);
+    if (sr) watchShadow(sr);
+  }
 }
 
 function onMutations(records: MutationRecord[]) {
@@ -369,8 +383,9 @@ function onMutations(records: MutationRecord[]) {
       if (n.nodeType !== 1) return;
       const el = n as Element;
       track(el);
+      const sr = shadowOf(el);
+      if (sr) watchShadow(sr);
       if (el.firstElementChild) scan(el);
-      if (el.shadowRoot) watchShadow(el.shadowRoot);
     });
   }
 }
@@ -379,8 +394,10 @@ const mo = new MutationObserver(onMutations);
 const MO_OPTS: MutationObserverInit = { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset'] };
 
 /** Open shadow roots don't see page CSS, so give them their own copy of the blur rule. */
+const watchedShadows = new WeakSet<ShadowRoot>();
 function watchShadow(sr: ShadowRoot) {
-  if (sr.querySelector('style[data-saff]')) return;
+  if (watchedShadows.has(sr)) return;
+  watchedShadows.add(sr);
   const style = document.createElement('style');
   style.dataset.saff = '';
   style.textContent =
@@ -390,6 +407,15 @@ function watchShadow(sr: ShadowRoot) {
   shadowStyles.add(style);
   scan(sr);
   mo.observe(sr, MO_OPTS);
+}
+
+/** shadow-hook.js (main world) reports shadow roots attached after insertion. */
+function onShadowAttached(e: Event) {
+  const host = e.target;
+  if (host instanceof Element) {
+    const sr = shadowOf(host);
+    if (sr) watchShadow(sr);
+  }
 }
 
 function onLoad(e: Event) {
@@ -510,6 +536,7 @@ function shutdown() {
   document.removeEventListener('contextmenu', onContextMenu, true);
   document.removeEventListener('click', onClick, true);
   document.removeEventListener(SHUTDOWN_EVENT, shutdown);
+  document.removeEventListener(SHADOW_EVENT, onShadowAttached, true);
   for (const t of ['loadeddata', 'seeked', 'playing', 'emptied']) document.removeEventListener(t, onVideoEvent, true);
   try {
     chrome.storage.onChanged.removeListener(onStorage);
@@ -521,6 +548,7 @@ function shutdown() {
 function start() {
   if (!root) return;
   document.addEventListener(SHUTDOWN_EVENT, shutdown);
+  document.addEventListener(SHADOW_EVENT, onShadowAttached, true);
   document.addEventListener('load', onLoad, true);
   document.addEventListener('error', onError, true);
   document.addEventListener('contextmenu', onContextMenu, true);

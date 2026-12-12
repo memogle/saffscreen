@@ -28,7 +28,7 @@ const builds = [
   // Extension pages and the service worker are ES modules.
   { ...common, format: 'esm', entryPoints: { background: 'src/background.ts', offscreen: 'src/offscreen.ts', popup: 'src/popup.ts' } },
   // The content script is injected as a classic script.
-  { ...common, format: 'iife', entryPoints: { content: 'src/content.ts' } },
+  { ...common, format: 'iife', entryPoints: { content: 'src/content.ts', 'shadow-hook': 'src/shadow-hook.ts' } },
 ];
 
 if (watch) {

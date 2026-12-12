@@ -150,6 +150,42 @@ await off.goto(A + '/');
 await off.waitForTimeout(500);
 console.log('new tab while disabled has script?', await off.evaluate(() => !!document.getElementById('icon').dataset.saff));
 
+// Turning it back on protects that already-open tab without a reload.
+await sw.evaluate(() => chrome.storage.sync.set({ enabled: true }));
+await off.waitForFunction(() => document.getElementById('same-beach')?.dataset.saff, null, { timeout: 10000 });
+console.log('re-enabled: old tab now protected:', await off.evaluate(() => document.getElementById('same-beach').dataset.saff));
+
+// Shadow DOM: a populated component appended inside a wrapper, and a root attached after insertion.
+await off.evaluate((A) => {
+  const wrap = document.createElement('div');
+  const host = document.createElement('div');
+  host.id = 'host1';
+  host.attachShadow({ mode: 'open' }).innerHTML = `<img id=sh1 src="${A}/shop.jpg?sh1" style="width:150px">`;
+  wrap.append(host);
+  document.body.prepend(wrap);
+  const late = document.createElement('div');
+  late.id = 'host2';
+  document.body.prepend(late);
+  setTimeout(() => (late.attachShadow({ mode: 'open' }).innerHTML = `<img id=sh2 src="${A}/beach.jpg?sh2" style="width:150px">`, window.__late = late), 50);
+}, A);
+await off.waitForFunction(() => document.getElementById('host1').shadowRoot.getElementById('sh1')?.dataset.saff, null, { timeout: 10000 });
+console.log('shadow root inside an appended wrapper:', await off.evaluate(() => document.getElementById('host1').shadowRoot.getElementById('sh1').dataset.saff));
+// A root attached after its host was inserted (caught by the main-world attachShadow hook).
+await off.waitForFunction(() => document.getElementById('host2').shadowRoot?.getElementById('sh2')?.dataset.saff, null, { timeout: 10000 });
+console.log('shadow root attached later:', await off.evaluate(() => document.getElementById('host2').shadowRoot.getElementById('sh2').dataset.saff));
+
+// src swapped while the first classification is still running.
+await off.evaluate((A) => {
+  const img = document.createElement('img');
+  img.id = 'swap';
+  img.style.width = '150px';
+  img.src = `${A}/summer.jpg?swap1`;
+  document.body.prepend(img);
+  img.addEventListener('load', () => { if (!img.src.includes('swap2')) img.src = `${A}/sculpture.jpg?swap2`; }, { once: true });
+}, A);
+await off.waitForFunction(() => { const i = document.getElementById('swap'); return i?.src.includes('swap2') && i.complete && i.dataset.saff; }, null, { timeout: 10000 });
+console.log('swapped src decided:', await off.evaluate(() => document.getElementById('swap').dataset.saff));
+
 console.log(errors.length ? `ERRORS:\n${errors.join('\n')}` : 'no console errors');
 await ctx.close();
 srvA.close();
