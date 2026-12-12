@@ -12,7 +12,9 @@ section { padding: 12px 14px; border-bottom: 1px solid var(--line); }
 .row .muted { margin: 0; word-break: break-all; }
 button { font: inherit; cursor: pointer; border: 1px solid var(--line); background: var(--chip); color: var(--fg); border-radius: 8px; padding: 6px 10px; }
 button:hover { border-color: var(--accent); }
-.segmented { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+.segmented { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+
+.segmented button { padding: 6px 2px; font-size: 12px; }
 .segmented button[aria-checked="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
 input[type="range"] { width: 100%; accent-color: var(--accent); }
 .stats { display: grid; grid-template-columns: 1fr 1fr; text-align: center; }

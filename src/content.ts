@@ -210,7 +210,7 @@ async function runImage(img: HTMLImageElement, src: string) {
     } else if (!i.pinned) {
       // Could not analyse (blocked download, decode error...). On the strict
       // setting stay hidden; otherwise don't break the page.
-      setState(img, settings?.sensitivity === 'high' ? 'nsfw' : 'safe');
+      setState(img, settings?.sensitivity === 'high' || settings?.sensitivity === 'strict' ? 'nsfw' : 'safe');
     }
   } finally {
     i.busy = false;

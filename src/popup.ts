@@ -6,6 +6,7 @@ const HELP: Record<Sensitivity, string> = {
   low: 'Yalnızca açıkça müstehcen görseller gizlenir.',
   medium: 'Müstehcen ve belirgin şekilde açık/kışkırtıcı görseller gizlenir. Önerilen.',
   high: 'Mayo, iç çamaşırı ve şüpheli her şey gizlenir; incelenemeyen görseller de gizli kalır.',
+  strict: 'Biraz açık her kıyafet de gizlenir. Normal fotoğraflar da sık sık bulanıklaşabilir.',
 };
 
 let settings: Settings;
