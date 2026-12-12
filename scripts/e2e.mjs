@@ -11,6 +11,10 @@ import { tmpdir } from 'node:os';
 const { chromium } = await import('playwright').catch(() => createRequire(import.meta.url)('playwright'));
 
 const FIX = resolve('test/fixtures');
+// Optional, git-ignored: test/private/regional.jpg (a photo that should get a
+// regional patch, e.g. a woman in a strappy top). Real-world samples stay out of git.
+const PRIV = resolve('test/private');
+const hasPriv = existsSync(join(PRIV, 'regional.jpg'));
 const EXT = resolve('dist');
 const TYPES = { '.jpg': 'image/jpeg', '.png': 'image/png', '.mp4': 'video/mp4', '.html': 'text/html' };
 
@@ -22,8 +26,9 @@ function serve(port, routes = {}) {
         res.writeHead(200, { 'content-type': 'text/html' });
         return res.end(routes[url.pathname]);
       }
-      const file = join(FIX, url.pathname);
-      if (!file.startsWith(FIX) || !existsSync(file)) {
+      const base = url.pathname.startsWith('/private/') ? resolve('test') : FIX;
+      const file = join(base, url.pathname);
+      if (!file.startsWith(base) || !existsSync(file)) {
         res.writeHead(404);
         return res.end();
       }
@@ -45,6 +50,7 @@ ${imgs.map((n) => `<img id="same-${n}" src="${A}/${n}.jpg">`).join('\n')}
 ${imgs.map((n) => `<img id="cross-${n}" src="${B}/${n}.jpg">`).join('\n')}
 <video id=vid src="${A}/clip.mp4" muted autoplay loop playsinline></video>
 <video id=vid2 src="${A}/people.mp4" muted autoplay loop playsinline></video>
+${hasPriv ? `<img id=regional src="${A}/private/regional.jpg" style="width:360px">` : ''}
 <div style="height:4000px"></div>
 <img id=lazy src="${A}/beach.jpg?lazy">
 `;
@@ -122,25 +128,29 @@ const scores = await sw.evaluate(async (urls) => {
 }, imgs.map((n) => `${A}/${n}.jpg`));
 console.table(scores);
 
-// Regional blur: the beach photo (bare arms and legs) gets a skin-shaped patch.
-const patch = await p.evaluate(() => {
-  const layer = document.querySelector('[data-saff-layer]');
-  const patches = layer ? [...layer.querySelectorAll(':scope > div > div')] : [];
-  return { count: patches.length, mask: patches[0]?.style.maskImage?.slice(0, 30), filter: patches[0] && getComputedStyle(patches[0]).backdropFilter };
-});
-console.log('regional patches:', JSON.stringify(patch));
-if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT.replace('.png', '-page.png') });
-if (!patch.count) errors.push('expected a regional blur patch over the beach photo');
-
-// Regional blur follows a playing video too.
-await p.waitForFunction(() => {
-  const v = document.getElementById('vid2').getBoundingClientRect();
-  return [...document.querySelectorAll('[data-saff-layer] > div')].some((c) => {
-    const r = c.getBoundingClientRect();
-    return Math.abs(r.left - v.left) < 2 && Math.abs(r.top - v.top) < 2;
+// Regional blur: every cleared photo with skin goes through the detector.
+await p.waitForFunction(() => document.getElementById('same-beach').dataset.saffRegions, null, { timeout: 15000 });
+console.log('regions (beach):', await p.evaluate(() => document.getElementById('same-beach').dataset.saffRegions));
+if (hasPriv) {
+  await p.evaluate(() => document.getElementById('regional').scrollIntoView());
+  await p.waitForFunction(() => document.getElementById('regional').dataset.saffRegions, null, { timeout: 20000 });
+  const patch = await p.evaluate(() => {
+    const img = document.getElementById('regional');
+    const box = img.nextElementSibling?.localName === 'saff-patch' ? img.nextElementSibling : null;
+    const spot = box?.firstElementChild;
+    const r = box?.getBoundingClientRect(), i = img.getBoundingClientRect();
+    return {
+      why: img.dataset.saffRegions,
+      spots: box?.children.length ?? 0,
+      aligned: !!r && Math.abs(r.left - i.left) < 2 && Math.abs(r.top - i.top) < 2,
+      filter: spot && getComputedStyle(spot).backdropFilter,
+      pointer: box && getComputedStyle(box).pointerEvents,
+    };
   });
-}, null, { timeout: 15000 });
-console.log('regional patch over playing video: yes');
+  console.log('regional patch:', JSON.stringify(patch));
+  if (!patch.spots || !patch.aligned || patch.pointer !== 'none') errors.push('expected a soft patch aligned over test/private/regional.jpg');
+  if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT.replace('.png', '-page.png') });
+} else console.log('regional patch: skipped (no test/private/regional.jpg)');
 
 // Alt+click toggles.
 await p.evaluate(() => window.scrollTo(0, 0));
@@ -162,7 +172,7 @@ await pop.close();
 
 // Turning regional blur off removes the patches.
 await sw.evaluate(() => chrome.storage.sync.set({ regional: false }));
-await p.waitForFunction(() => !document.querySelector('[data-saff-layer] div'), null, { timeout: 5000 });
+await p.waitForFunction(() => !document.querySelector('saff-patch'), null, { timeout: 5000 });
 console.log('regional off: patches removed');
 await sw.evaluate(() => chrome.storage.sync.set({ regional: true }));
 

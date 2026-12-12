@@ -1,5 +1,5 @@
-// Finds exposed skin (arms, legs, shoulders, belly; not the face) with the
-// MediaPipe multiclass selfie segmenter, for blurring only those regions.
+// Measures bare skin (not the face) with the MediaPipe multiclass selfie
+// segmenter. Used only to confirm that a detected region is really revealing.
 // Runs inside the offscreen document, entirely on the device.
 
 import { FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision';
@@ -7,18 +7,6 @@ import { softwareGL } from './gpu';
 
 /** Category index of "body-skin" in selfie_multiclass_256x256. */
 const BODY_SKIN = 2;
-/** Long side of the returned mask; the page scales it up smoothly. */
-const MASK_SIDE = 96;
-
-export interface SkinMask {
-  w: number;
-  h: number;
-  /** w*h bytes, 0 or 255, base64. */
-  data: string;
-  /** Share of the image that is exposed body skin (0..1). */
-  coverage: number;
-}
-
 let segPromise: Promise<ImageSegmenter> | null = null;
 
 async function create(): Promise<ImageSegmenter> {
@@ -49,45 +37,39 @@ export function getSegmenter(): Promise<ImageSegmenter> {
   return segPromise;
 }
 
-function toBase64(bytes: Uint8Array): string {
-  let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s);
+export interface SkinMap {
+  /** Share of body-skin pixels inside a normalized rectangle (0..1 coordinates). */
+  share(x0: number, y0: number, x1: number, y1: number): number;
 }
 
-export async function skinMask(bmp: ImageBitmap): Promise<SkinMask> {
+export async function skinMap(bmp: ImageBitmap): Promise<SkinMap> {
   const seg = await getSegmenter();
   const result = seg.segment(bmp);
   const cat = result.categoryMask!;
-  try {
-    const src = cat.getAsUint8Array();
-    const sw = cat.width;
-    const sh = cat.height;
-    const scale = MASK_SIDE / Math.max(sw, sh);
-    const w = Math.max(1, Math.round(sw * scale));
-    const h = Math.max(1, Math.round(sh * scale));
-    const out = new Uint8Array(w * h);
-    let skin = 0;
-    for (let i = 0; i < src.length; i++) if (src[i] === BODY_SKIN) skin++;
-    // Downscale with "any skin in the block" so thin limbs survive, then grow
-    // by one cell so the blur still covers a person who moves between updates.
-    for (let y = 0; y < sh; y++) {
-      const ty = Math.min(h - 1, Math.floor(y * scale));
-      for (let x = 0; x < sw; x++) if (src[y * sw + x] === BODY_SKIN) out[ty * w + Math.min(w - 1, Math.floor(x * scale))] = 255;
+  const w = cat.width;
+  const h = cat.height;
+  const src = cat.getAsUint8Array();
+  // Summed-area table of skin pixels, so each region query is O(1).
+  const sat = new Uint32Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let row = 0;
+    for (let x = 0; x < w; x++) {
+      row += src[y * w + x] === BODY_SKIN ? 1 : 0;
+      sat[(y + 1) * (w + 1) + x + 1] = sat[y * (w + 1) + x + 1] + row;
     }
-    const grown = new Uint8Array(out);
-    for (let y = 0; y < h; y++)
-      for (let x = 0; x < w; x++)
-        if (out[y * w + x])
-          for (let dy = -1; dy <= 1; dy++)
-            for (let dx = -1; dx <= 1; dx++) {
-              const yy = y + dy;
-              const xx = x + dx;
-              if (yy >= 0 && yy < h && xx >= 0 && xx < w) grown[yy * w + xx] = 255;
-            }
-    return { w, h, data: toBase64(grown), coverage: skin / src.length };
-  } finally {
-    cat.close();
-    result.close();
   }
+  cat.close();
+  result.close();
+  return {
+    share(x0, y0, x1, y1) {
+      const ax = Math.max(0, Math.min(w, Math.round(x0 * w)));
+      const bx = Math.max(0, Math.min(w, Math.round(x1 * w)));
+      const ay = Math.max(0, Math.min(h, Math.round(y0 * h)));
+      const by = Math.max(0, Math.min(h, Math.round(y1 * h)));
+      const area = (bx - ax) * (by - ay);
+      if (area <= 0) return 0;
+      const sum = sat[by * (w + 1) + bx] - sat[ay * (w + 1) + bx] - sat[by * (w + 1) + ax] + sat[ay * (w + 1) + ax];
+      return sum / area;
+    },
+  };
 }

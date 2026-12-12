@@ -2,7 +2,7 @@
 
 Video izlerken, alışveriş ya da haber sitelerinde gezinirken müstehcen olabilecek görselleri ve video karelerini **anında** bulanıklaştıran Chrome eklentisi (Manifest V3).
 
-Görseller cihazınızda çalışan yapay zekâ modelleriyle (NSFWJS MobileNetV2 ve MediaPipe bölütleyici) incelenir. **Hiçbir görsel ya da veri internete gönderilmez.**
+Görseller cihazınızda çalışan yapay zekâ modelleriyle (NSFWJS MobileNetV2, NudeNet ve MediaPipe bölütleyici) incelenir. **Hiçbir görsel ya da veri internete gönderilmez.**
 
 ## Nasıl çalışır
 
@@ -10,7 +10,7 @@ Görseller cihazınızda çalışan yapay zekâ modelleriyle (NSFWJS MobileNetV2
 2. Ekrana yakın olan görseller modele gönderilir. Temiz çıkanların bulanıklığı kalkar, müstehcen olanlar bulanık kalır.
 3. Videolarda, video oynarken ve ekrandayken saniyede yaklaşık bir kare incelenir. Uygunsuz bir kare görüldüğü an video bulanıklaşır; iki temiz kare üst üste gelince açılır.
 
-4. **Bölgesel kapatma** (varsayılan açık): temiz çıkan görsel ve videolarda ikinci bir model (MediaPipe çok sınıflı bölütleyici) açık teni (kol, bacak, omuz, göğüs dekoltesi, bel; yüz hariç) bulur ve yalnızca o bölgeyi gri bir bulanıklıkla kapatır. Videoda bu maske saniyede birkaç kez güncellenir.
+4. **Bölgesel kapatma** (varsayılan açık): temiz çıkan görsel ve videolarda bir vücut bölgesi dedektörü (NudeNet) kadınlara özgü bölgeleri arar. Yalnızca gerçekten açık durumlarda (göğüs dekoltesi, sütyen/bikini üstü, askılı ya da sıfır kollu üst, açık karın, mayo) o bölgeye yaklaşık, kenarları yumuşak bir bulanıklık konur. Bir bölgenin "açık" sayılması için çevresinde gerçekten çıplak ten olması gerekir; bunu MediaPipe ten bölütleyici ölçer. Erkekler, kapalı giyinmiş kadınlar ve sadece yüz/el görünen kareler kapatılmaz. Yama görselin hemen yanına eklenir, sayfanın düğme ve ikonlarının altında kalır, tıklamaları engellemez.
 
 Hızlı kalması için:
 
@@ -59,8 +59,9 @@ static/            manifest, popup, CSS, simgeler (dist/ içine aynen kopyalanı
 src/content.ts     sayfadaki görselleri/videoları bulur, karar verir, bulanıklığı açar
 src/background.ts  servis çalışanı: içerik betiğini kaydeder, sınıflandırıcıya iletir, sağ tık menüsü
 src/offscreen.ts   gizli sayfa: yapay zekâ modelleri burada çalışır
-src/segmenter.ts   açık ten bölütleme (MediaPipe)
-src/overlay.ts     bölgesel bulanıklık katmanı
+src/detector.ts    açık bölge dedektörü (NudeNet, onnxruntime-web)
+src/segmenter.ts   ten oranı ölçümü (MediaPipe)
+src/overlay.ts     yumuşak kenarlı bölgesel bulanıklık yamaları
 src/popup.ts       ayarlar penceresi
 src/shared.ts      ayarlar, eşik değerleri, mesaj tipleri
 scripts/           derleme, modeli npm paketinden çıkarma, uçtan uca test
@@ -73,9 +74,12 @@ scripts/           derleme, modeli npm paketinden çıkarma, uçtan uca test
 - CSS arka plan görselleri (`background-image`) ve `<canvas>` ile çizilen içerik şimdilik incelenmez.
 - Kaynağı başka bir siteden gelen ve CORS izni olmayan videolarda kare okunamadığı için sekmenin ekran görüntüsü kullanılır (saniyede en fazla bir). Bu tür videolar ilk karede bulanık başlamaz.
 - Bir görselin neden gizlendiğini görmek için öğeyi Geliştirici Araçları'nda inceleyin: `data-saff-why` özelliği modelin puanlarını gösterir.
-- Bölgesel kapatma elleri ve boynu da kapatır; uzaktan çekilmiş küçük insanları kaçırabilir; deri ya da ten rengi nesneleri bazen ten sanabilir.
+- Bölgesel kapatma yüzü görünmeyen kareleri (sadece bacak, ayakkabı reklamı gibi) ve uzaktan çekilmiş küçük insanları çoğu zaman kaçırır. Kısa etek / sadece açık bacak bu modda kapatılmaz.
+- Ekran kartı yoksa dedektör görsel başına ~0,3–0,6 sn sürer; temiz görseller o süre boyunca bulanık bekler. WebGPU olan bilgisayarlarda çok daha hızlıdır.
 - Model mükemmel değildir; yanlış pozitif/negatif olabilir. Tek tek düzeltmek için Alt + tık kullanılabilir.
 
 ## Lisanslar
 
-Modeller: [NSFWJS](https://github.com/infinitered/nsfwjs) (MIT, Infinite Red) ve [MediaPipe selfie multiclass segmenter](https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter) (Apache 2.0; derleme sırasında bir kez indirilir ve sağlaması doğrulanır). TensorFlow.js ve MediaPipe Tasks: Apache 2.0.
+Modeller: [NSFWJS](https://github.com/infinitered/nsfwjs) (MIT, Infinite Red) ve [MediaPipe selfie multiclass segmenter](https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter) (Apache 2.0; derleme sırasında bir kez indirilir ve sağlaması doğrulanır). TensorFlow.js ve MediaPipe Tasks: Apache 2.0. onnxruntime-web: MIT.
+
+**Önemli:** [NudeNet](https://github.com/notAI-tech/NudeNet) modeli (`320n.onnx`, PyPI paketinden derleme sırasında indirilir ve sağlaması doğrulanır) **AGPL-3.0** lisanslıdır. Eklentiyi başkalarına dağıtırsanız (ör. Chrome Web Mağazası) kaynak kodunu da AGPL-3.0 ile açmanız gerekir.

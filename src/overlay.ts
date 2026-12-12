@@ -1,49 +1,31 @@
-// Regional blur: a blurred, grey-tinted patch shaped like the exposed skin,
-// laid over an image or video. It lives in one fixed layer on top of the page
-// (so it never changes the page's own layout) and uses backdrop-filter, so it
-// works for cross-origin media too. The mask is small and scaled up smoothly.
+// Regional blur: soft, feathered ellipses of blur laid over parts of an image
+// or video. Each patch is inserted right after the media element in the page,
+// so it inherits the page's own clipping (rounded corners, carousels) and
+// stacking: site controls drawn above the image stay above the blur. It is
+// absolutely positioned and ignores the mouse, so it never changes layout or
+// blocks clicks. backdrop-filter blurs whatever is underneath, so it works for
+// cross-origin media too.
 
-import type { SkinMaskData } from './shared';
+import type { Region } from './shared';
 
 type Media = HTMLImageElement | HTMLVideoElement;
 
 interface Entry {
-  clip: HTMLDivElement;
-  patch: HTMLDivElement;
-  maskUrl: string;
+  patch: HTMLElement;
+  key: string;
 }
 
-let layer: HTMLDivElement | null = null;
 const entries = new Map<Media, Entry>();
-let raf = 0;
+const ro = new ResizeObserver((items) => items.forEach((it) => reposition(it.target as Media)));
+let timer = 0;
 let hiddenAll = false;
-const maskCanvas = document.createElement('canvas');
 
-function ensureLayer(): HTMLDivElement {
-  if (layer?.isConnected) return layer;
-  layer = document.createElement('div');
-  layer.setAttribute('data-saff-layer', '');
-  layer.style.cssText =
-    'position:fixed;inset:0;pointer-events:none;z-index:2147483646;overflow:hidden;contain:strict;';
-  layer.style.display = hiddenAll ? 'none' : '';
-  layerHost().appendChild(layer);
-  return layer;
+function anchorOf(el: Media): Element {
+  const p = el.parentElement;
+  return p instanceof HTMLPictureElement ? p : el;
 }
 
-function maskToUrl(m: SkinMaskData): string {
-  maskCanvas.width = m.w;
-  maskCanvas.height = m.h;
-  const ctx = maskCanvas.getContext('2d')!;
-  const img = ctx.createImageData(m.w, m.h);
-  const bytes = atob(m.data);
-  for (let i = 0; i < bytes.length; i++) {
-    img.data[i * 4 + 3] = bytes.charCodeAt(i); // only alpha matters for mask-image
-  }
-  ctx.putImageData(img, 0, 0);
-  return maskCanvas.toDataURL('image/png');
-}
-
-/** Where the media's pixels actually land inside its box (object-fit aware). */
+/** Where the media's pixels land inside its box (object-fit aware), in px. */
 function contentRect(el: Media, box: DOMRect): { x: number; y: number; w: number; h: number } {
   const iw = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
   const ih = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight;
@@ -53,88 +35,95 @@ function contentRect(el: Media, box: DOMRect): { x: number; y: number; w: number
   if (fit === 'contain') s = Math.min(box.width / iw, box.height / ih);
   else if (fit === 'cover') s = Math.max(box.width / iw, box.height / ih);
   else if (fit === 'scale-down') s = Math.min(1, box.width / iw, box.height / ih);
-  else s = 1; // none
+  else s = 1;
   const w = iw * s;
   const h = ih * s;
   return { x: (box.width - w) / 2, y: (box.height - h) / 2, w, h };
 }
 
-function place(el: Media, e: Entry) {
+function reposition(el: Media) {
+  const e = entries.get(el);
+  if (!e) return;
+  if (!el.isConnected) return remove(el);
+  // Keep the patch right after the media (frameworks may move nodes around).
+  const anchor = anchorOf(el);
+  if (e.patch.previousElementSibling !== anchor) anchor.after(e.patch);
   const box = el.getBoundingClientRect();
-  if (!el.isConnected || box.width < 2 || box.height < 2) {
-    e.clip.style.display = 'none';
+  if (box.width < 2 || box.height < 2 || hiddenAll) {
+    e.patch.style.display = 'none';
     return;
   }
-  e.clip.style.display = '';
-  e.clip.style.transform = `translate(${box.left}px,${box.top}px)`;
-  e.clip.style.width = `${box.width}px`;
-  e.clip.style.height = `${box.height}px`;
+  e.patch.style.display = 'block';
   const c = contentRect(el, box);
-  e.patch.style.transform = `translate(${c.x}px,${c.y}px)`;
+  // Measure where (0,0) of the patch's containing block is, then offset.
+  e.patch.style.left = '0px';
+  e.patch.style.top = '0px';
+  const origin = e.patch.getBoundingClientRect();
+  e.patch.style.left = `${box.left + c.x - origin.left}px`;
+  e.patch.style.top = `${box.top + c.y - origin.top}px`;
   e.patch.style.width = `${c.w}px`;
   e.patch.style.height = `${c.h}px`;
+  const z = getComputedStyle(el).zIndex;
+  e.patch.style.zIndex = z === 'auto' ? '' : z;
 }
 
-function layerHost(): Element {
-  // In fullscreen only the fullscreen element is drawn, so the layer must live inside it.
-  const fs = document.fullscreenElement;
-  return fs && !(fs instanceof HTMLVideoElement) ? fs : (document.body ?? document.documentElement);
+function tick() {
+  timer = 0;
+  for (const el of [...entries.keys()]) reposition(el);
+  if (entries.size) timer = window.setTimeout(tick, 500);
 }
 
-function loop() {
-  raf = 0;
-  if (layer && layer.parentElement !== layerHost()) layerHost().appendChild(layer);
-  for (const [el, e] of entries) {
-    if (!el.isConnected) remove(el);
-    else place(el, e);
-  }
-  if (entries.size) raf = requestAnimationFrame(loop);
+function makeSpot(r: Region): HTMLElement {
+  const spot = document.createElement('div');
+  // Slightly larger than the region; the radial mask fades the edge out.
+  const padX = r.w * 0.12;
+  const padY = r.h * 0.12;
+  spot.style.cssText =
+    `position:absolute;left:${(r.x - padX) * 100}%;top:${(r.y - padY) * 100}%;` +
+    `width:${(r.w + 2 * padX) * 100}%;height:${(r.h + 2 * padY) * 100}%;` +
+    'backdrop-filter:blur(calc(var(--saff-blur,28px) * 1.2));-webkit-backdrop-filter:blur(calc(var(--saff-blur,28px) * 1.2));' +
+    'mask-image:radial-gradient(closest-side,#000 55%,transparent 100%);-webkit-mask-image:radial-gradient(closest-side,#000 55%,transparent 100%);';
+  return spot;
 }
 
-/** Show (or update) the regional blur for one element. */
-export function setMask(el: Media, m: SkinMaskData) {
+/** Show (or update) the soft blur spots for one element. An empty list removes them. */
+export function setRegions(el: Media, regions: Region[]) {
+  if (!regions.length) return remove(el);
+  const key = regions.map((r) => [r.x, r.y, r.w, r.h].map((v) => v.toFixed(3)).join(',')).join(';');
   let e = entries.get(el);
   if (!e) {
-    const clip = document.createElement('div');
-    clip.style.cssText = 'position:absolute;left:0;top:0;overflow:hidden;will-change:transform;';
-    const patch = document.createElement('div');
-    patch.style.cssText =
-      'position:absolute;left:0;top:0;will-change:transform;' +
-      'backdrop-filter:blur(var(--saff-blur,28px)) saturate(.4);-webkit-backdrop-filter:blur(var(--saff-blur,28px));' +
-      'background:rgba(120,120,120,.45);mask-size:100% 100%;-webkit-mask-size:100% 100%;mask-repeat:no-repeat;-webkit-mask-repeat:no-repeat;';
-    clip.appendChild(patch);
-    ensureLayer().appendChild(clip);
-    e = { clip, patch, maskUrl: '' };
+    const patch = document.createElement('saff-patch');
+    patch.setAttribute('aria-hidden', 'true');
+    patch.style.cssText = 'position:absolute;display:block;pointer-events:none;overflow:hidden;margin:0;padding:0;border:0;';
+    e = { patch, key: '' };
     entries.set(el, e);
+    ro.observe(el);
   }
-  const url = maskToUrl(m);
-  if (url !== e.maskUrl) {
-    e.maskUrl = url;
-    e.patch.style.maskImage = `url(${url})`;
-    e.patch.style.webkitMaskImage = `url(${url})`;
+  if (e.key !== key) {
+    e.key = key;
+    e.patch.replaceChildren(...regions.map(makeSpot));
   }
-  place(el, e);
-  if (!raf) raf = requestAnimationFrame(loop);
+  reposition(el);
+  if (!timer) timer = window.setTimeout(tick, 500);
 }
 
 export function remove(el: Media) {
   const e = entries.get(el);
   if (!e) return;
-  e.clip.remove();
+  e.patch.remove();
   entries.delete(el);
+  ro.unobserve(el);
 }
 
-export function hasMask(el: Media): boolean {
+export function hasRegions(el: Media): boolean {
   return entries.has(el);
 }
 
 export function setOverlaysHidden(hidden: boolean) {
   hiddenAll = hidden;
-  if (layer) layer.style.display = hidden ? 'none' : '';
+  for (const el of entries.keys()) reposition(el);
 }
 
 export function clearAll() {
   for (const el of [...entries.keys()]) remove(el);
-  layer?.remove();
-  layer = null;
 }

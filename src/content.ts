@@ -7,7 +7,7 @@
 //  - verdicts are cached per URL, in this page and in the classifier,
 //  - videos are sampled about once a second, only while visible and playing.
 
-import { clearAll, remove as removeMask, setMask, setOverlaysHidden } from './overlay';
+import { clearAll, remove as removeMask, setOverlaysHidden, setRegions } from './overlay';
 import {
   getSettings,
   isUnsafe,
@@ -17,10 +17,10 @@ import {
   type ClassifyResponse,
   type ImageSource,
   type Scores,
-  type SegmentRequest,
-  type SegmentResponse,
+  type Region,
+  type RegionsRequest,
+  type RegionsResponse,
   type Settings,
-  type SkinMaskData,
 } from './shared';
 
 type Media = HTMLImageElement | HTMLVideoElement;
@@ -62,9 +62,7 @@ let stopped = false;
 
 const infos = new WeakMap<Media, Info>();
 let slotSeq = 0;
-const maskCache = new Map<string, SkinMaskData | null>();
-/** Exposed skin smaller than this share of the image is left alone. */
-const MIN_COVERAGE = 0.004;
+const regionCache = new Map<string, Region[]>();
 const pageCache = new Map<string, Scores>();
 const hidden = new Set<Media>();
 const visibleVideos = new Set<HTMLVideoElement>();
@@ -156,7 +154,7 @@ async function snapshot(el: CanvasImageSource, w = SIZE, h = SIZE): Promise<stri
   }
 }
 
-/** Aspect-preserving snapshot for the segmenter. */
+/** Aspect-preserving snapshot for the region detector. */
 function segSnapshot(el: Media, side: number): Promise<string | null> {
   const iw = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
   const ih = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight;
@@ -171,24 +169,25 @@ function wantsRegional(el: Media): boolean {
   return r.width >= 80 && r.height >= 80;
 }
 
-async function segment(req: Omit<SegmentRequest, 'type'>): Promise<SegmentResponse> {
-  return (await send<SegmentResponse>({ type: 'segment', ...req })) ?? { ok: false, error: 'no response' };
+async function findRegions(req: Omit<RegionsRequest, 'type'>): Promise<RegionsResponse> {
+  return (await send<RegionsResponse>({ type: 'regions', ...req })) ?? { ok: false, error: 'no response' };
 }
 
-/** Finds exposed skin in a cleared image and lays the regional blur over it. */
+/** Finds revealing regions in a cleared image and lays soft blur spots over them. */
 async function regionalImage(img: HTMLImageElement, src: string, readable: boolean): Promise<void> {
-  let mask = maskCache.get(src);
-  if (mask === undefined) {
-    let res: SegmentResponse | null = null;
+  let regions = regionCache.get(src);
+  if (regions === undefined) {
+    let res: RegionsResponse | null = null;
     if (readable) {
-      const data = await segSnapshot(img, 384);
-      if (data) res = await segment({ source: { kind: 'data', data, key: src.startsWith('blob:') ? undefined : src } });
+      const data = await segSnapshot(img, 640);
+      if (data) res = await findRegions({ source: { kind: 'data', data, key: src.startsWith('blob:') ? undefined : src } });
     }
-    if (!res && /^https?:/i.test(src)) res = await segment({ source: { kind: 'url', url: src } });
-    mask = res?.ok && res.mask.coverage >= MIN_COVERAGE ? res.mask : null;
-    maskCache.set(src, mask);
+    if (!res && /^https?:/i.test(src)) res = await findRegions({ source: { kind: 'url', url: src } });
+    regions = res?.ok ? res.regions : [];
+    if (res?.ok) img.dataset.saffRegions = res.debug || '-';
+    regionCache.set(src, regions);
   }
-  if (mask && srcOf(img) === src) setMask(img, mask);
+  if (srcOf(img) === src) setRegions(img, regions);
 }
 
 async function classify(source: ImageSource, priority: number): Promise<ClassifyResponse> {
@@ -220,11 +219,11 @@ function queueImage(img: HTMLImageElement) {
     return;
   }
   const cached = pageCache.get(src);
-  if (cached && (!settings?.regional || maskCache.has(src) || verdict(cached) === 'nsfw' || (cached.skin ?? 1) < 0.03 || !wantsRegional(img))) {
+  if (cached && (!settings?.regional || regionCache.has(src) || verdict(cached) === 'nsfw' || (cached.skin ?? 1) < 0.03 || !wantsRegional(img))) {
     i.src = src;
     i.scores = cached;
-    const m = maskCache.get(src);
-    if (m && verdict(cached) === 'safe' && settings?.regional) setMask(img, m);
+    const rs = regionCache.get(src);
+    if (rs && verdict(cached) === 'safe' && settings?.regional) setRegions(img, rs);
     setState(img, verdict(cached));
     return;
   }
@@ -357,27 +356,26 @@ async function sampleVideo(v: HTMLVideoElement) {
   }
 }
 
-/** Updates the regional skin mask of a playing video (several times a second). */
+/** Updates the regional blur of a playing video (a few times a second). */
 async function sampleSeg(v: HTMLVideoElement) {
   const i = info(v);
   if (i.segBusy) return;
   i.segBusy = true;
   try {
-    const data = await segSnapshot(v, 256);
+    const data = await segSnapshot(v, 640);
     if (!data) {
       i.tainted = true;
       return;
     }
-    const res = await segment({ source: { kind: 'data', data }, slot: i.slot });
+    const res = await findRegions({ source: { kind: 'data', data }, slot: i.slot });
     if (stopped || !res.ok) return;
     i.segDone = true;
-    const show = settings?.regional && res.mask.coverage >= MIN_COVERAGE && v.dataset.saff !== 'nsfw' && !i.pinned;
-    if (show) setMask(v, res.mask);
-    else removeMask(v);
+    const show = settings?.regional && v.dataset.saff !== 'nsfw' && !i.pinned;
+    setRegions(v, show ? res.regions : []);
   } finally {
     i.segBusy = false;
     // Paused: one update until the next seek/play. Playing: as fast as the model allows.
-    i.segAt = v.paused ? Infinity : performance.now() + 120;
+    i.segAt = v.paused ? Infinity : performance.now() + 150;
   }
 }
 

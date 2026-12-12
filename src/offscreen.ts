@@ -8,8 +8,9 @@ import '@tensorflow/tfjs-backend-webgl';
 import '@tensorflow/tfjs-backend-cpu';
 import { setWasmPaths } from '@tensorflow/tfjs-backend-wasm';
 import { loadGraphModel, type GraphModel } from '@tensorflow/tfjs-converter';
-import { CLASS_ORDER, type ClassifyResponse, type OffscreenClassify, type OffscreenSegment, type Scores, type SegmentResponse } from './shared';
-import { getSegmenter, skinMask, type SkinMask } from './segmenter';
+import { CLASS_ORDER, type ClassifyResponse, type OffscreenClassify, type OffscreenRegions, type Region, type RegionsResponse, type Scores } from './shared';
+import { getSegmenter } from './segmenter';
+import { detectorBackend, getDetector, revealingRegions } from './detector';
 import { softwareGL } from './gpu';
 
 const SIZE = 224;
@@ -261,51 +262,46 @@ async function runBatch(batch: Job[]) {
   });
 }
 
-// ---- Skin segmentation (regional blur) ----
+// ---- Revealing regions (regional blur) ----
 
-const maskCache = new Map<string, SkinMask>();
-let segChain: Promise<unknown> = Promise.resolve();
+const regionCache = new Map<string, { regions: Region[]; debug: string }>();
+let regionChain: Promise<unknown> = Promise.resolve();
 /** For video frames only the newest request per slot matters. */
 const latestSlot = new Map<string, number>();
-let segSeq = 0;
+let regionSeq = 0;
 
-async function segment(req: OffscreenSegment): Promise<SegmentResponse> {
+async function regions(req: OffscreenRegions): Promise<RegionsResponse> {
   if (req.key) {
-    const hit = maskCache.get(req.key);
-    if (hit) return { ok: true, mask: hit };
+    const hit = regionCache.get(req.key);
+    if (hit) return { ok: true, ...hit };
   }
-  const seq = ++segSeq;
+  const seq = ++regionSeq;
   if (req.slot) latestSlot.set(req.slot, seq);
-  const run = segChain.then(async (): Promise<SegmentResponse> => {
+  const run = regionChain.then(async (): Promise<RegionsResponse> => {
     if (req.slot && latestSlot.get(req.slot) !== seq) return { ok: false, error: 'stale' };
     const blob = await fetchBlob(req.src);
-    if (blob.type.includes('svg')) return { ok: true, mask: { w: 1, h: 1, data: 'AA==', coverage: 0 } };
-    const probe = await createImageBitmap(blob);
-    const k = Math.min(1, 512 / Math.max(probe.width, probe.height));
-    const bmp = k < 1
-      ? await createImageBitmap(probe, { resizeWidth: Math.round(probe.width * k), resizeHeight: Math.round(probe.height * k), resizeQuality: 'medium' })
-      : probe;
+    if (blob.type.includes('svg')) return { ok: true, regions: [] };
+    const bmp = await createImageBitmap(blob);
     try {
-      const mask = await skinMask(bmp);
+      const r = await revealingRegions(bmp);
       if (req.key) {
-        maskCache.set(req.key, mask);
-        if (maskCache.size > 1000) maskCache.delete(maskCache.keys().next().value!);
+        regionCache.set(req.key, r);
+        if (regionCache.size > 2000) regionCache.delete(regionCache.keys().next().value!);
       }
-      return { ok: true, mask };
+      return { ok: true, ...r };
     } finally {
       bmp.close();
-      probe.close();
     }
   });
-  segChain = run.catch(() => undefined);
+  regionChain = run.catch(() => undefined);
   return run.catch((e) => ({ ok: false, error: String(e) }));
 }
 
-chrome.runtime.onMessage.addListener((msg: OffscreenClassify | OffscreenSegment | { target: 'offscreen'; type: 'ping' }, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg: OffscreenClassify | OffscreenRegions | { target: 'offscreen'; type: 'ping' }, _sender, sendResponse) => {
   if (msg?.target !== 'offscreen') return false;
   if (msg.type === 'ping') {
     getModel().then(
-      () => sendResponse({ ok: true, backend: tf.getBackend() }),
+      () => sendResponse({ ok: true, backend: tf.getBackend(), detector: detectorBackend }),
       (e) => sendResponse({ ok: false, error: String(e) }),
     );
     return true;
@@ -314,11 +310,13 @@ chrome.runtime.onMessage.addListener((msg: OffscreenClassify | OffscreenSegment 
     enqueue(msg).then(sendResponse);
     return true;
   }
-  if (msg.type === 'segment') {
-    segment(msg).then(sendResponse);
+  if (msg.type === 'regions') {
+    regions(msg).then(sendResponse);
     return true;
   }
   return false;
 });
 
-void getModel().then(() => getSegmenter()).catch(() => {});
+void getModel()
+  .then(() => Promise.all([getDetector(), getSegmenter()]))
+  .catch(() => {});

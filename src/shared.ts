@@ -9,7 +9,7 @@ export interface Settings {
   blur: number;
   /** Hostnames (e.g. "example.com") where SafEkran is switched off. */
   disabledSites: string[];
-  /** Blur only exposed skin (arms, legs...) instead of nothing, in safe images and videos. */
+  /** In images the NSFW model cleared, softly blur revealing regions on women (cleavage, bikini...). */
   regional: boolean;
 }
 
@@ -106,26 +106,27 @@ export interface StatsResponse {
   hidden: number;
 }
 
-export interface SegmentRequest {
-  type: 'segment';
+/** Normalized (0..1) box; drawn as a soft ellipse. */
+export interface Region {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface RegionsRequest {
+  type: 'regions';
   source: { kind: 'data'; data: string; key?: string } | { kind: 'url'; url: string };
   /** Video frames: only the newest request for this slot is processed. */
   slot?: string;
 }
 
-export interface OffscreenSegment {
+export interface OffscreenRegions {
   target: 'offscreen';
-  type: 'segment';
+  type: 'regions';
   src: string;
   key: string;
   slot?: string;
 }
 
-export interface SkinMaskData {
-  w: number;
-  h: number;
-  data: string;
-  coverage: number;
-}
-
-export type SegmentResponse = { ok: true; mask: SkinMaskData } | { ok: false; error: string };
+export type RegionsResponse = { ok: true; regions: Region[]; debug?: string } | { ok: false; error: string };
