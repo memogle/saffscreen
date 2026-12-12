@@ -9,6 +9,8 @@ export interface Settings {
   blur: number;
   /** Hostnames (e.g. "example.com") where SafEkran is switched off. */
   disabledSites: string[];
+  /** Blur only exposed skin (arms, legs...) instead of nothing, in safe images and videos. */
+  regional: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -16,6 +18,7 @@ export const DEFAULT_SETTINGS: Settings = {
   sensitivity: 'medium',
   blur: 28,
   disabledSites: [],
+  regional: true,
 };
 
 export async function getSettings(): Promise<Settings> {
@@ -102,3 +105,27 @@ export interface StatsResponse {
   scanned: number;
   hidden: number;
 }
+
+export interface SegmentRequest {
+  type: 'segment';
+  source: { kind: 'data'; data: string; key?: string } | { kind: 'url'; url: string };
+  /** Video frames: only the newest request for this slot is processed. */
+  slot?: string;
+}
+
+export interface OffscreenSegment {
+  target: 'offscreen';
+  type: 'segment';
+  src: string;
+  key: string;
+  slot?: string;
+}
+
+export interface SkinMaskData {
+  w: number;
+  h: number;
+  data: string;
+  coverage: number;
+}
+
+export type SegmentResponse = { ok: true; mask: SkinMaskData } | { ok: false; error: string };

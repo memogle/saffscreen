@@ -2,6 +2,7 @@ import * as esbuild from 'esbuild';
 import { cpSync, mkdirSync, rmSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { extractModel } from './extract-model.mjs';
+import { fetchSegmenterModel } from './fetch-segmenter.mjs';
 
 const watch = process.argv.includes('--watch');
 const zip = process.argv.includes('--zip');
@@ -11,6 +12,10 @@ rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 cpSync('static', out, { recursive: true });
 extractModel(out);
+cpSync(await fetchSegmenterModel(), `${out}/models/selfie_multiclass_256x256.tflite`);
+mkdirSync(`${out}/mediapipe`, { recursive: true });
+for (const f of ['vision_wasm_internal.js', 'vision_wasm_internal.wasm', 'vision_wasm_nosimd_internal.js', 'vision_wasm_nosimd_internal.wasm'])
+  cpSync(`node_modules/@mediapipe/tasks-vision/wasm/${f}`, `${out}/mediapipe/${f}`);
 mkdirSync(`${out}/wasm`, { recursive: true });
 for (const f of ['tfjs-backend-wasm-simd.wasm', 'tfjs-backend-wasm-threaded-simd.wasm', 'tfjs-backend-wasm.wasm']) cpSync(`node_modules/@tensorflow/tfjs-backend-wasm/dist/${f}`, `${out}/wasm/${f}`);
 

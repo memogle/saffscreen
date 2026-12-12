@@ -24,6 +24,7 @@ function siteOff(): boolean {
 
 function render() {
   $<HTMLInputElement>('enabled').checked = settings.enabled;
+  $<HTMLInputElement>('regional').checked = settings.regional;
   document.body.classList.toggle('off', !settings.enabled);
   document.querySelectorAll<HTMLButtonElement>('[data-level]').forEach((b) => {
     b.setAttribute('aria-checked', String(b.dataset.level === settings.sensitivity));
@@ -50,6 +51,7 @@ async function init() {
   render();
 
   $<HTMLInputElement>('enabled').addEventListener('change', (e) => save({ enabled: (e.target as HTMLInputElement).checked }));
+  $<HTMLInputElement>('regional').addEventListener('change', (e) => save({ regional: (e.target as HTMLInputElement).checked }));
   document.querySelectorAll<HTMLButtonElement>('[data-level]').forEach((b) =>
     b.addEventListener('click', () => save({ sensitivity: b.dataset.level as Sensitivity })),
   );

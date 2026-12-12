@@ -9,6 +9,8 @@ import {
   type ClassifyRequest,
   type ClassifyResponse,
   type OffscreenClassify,
+  type SegmentRequest,
+  type SegmentResponse,
   type Settings,
 } from './shared';
 
@@ -161,6 +163,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'classify':
       classify(msg as ClassifyRequest, sender).then(sendResponse);
       return true;
+    case 'segment': {
+      const r = msg as SegmentRequest;
+      const job =
+        r.source.kind === 'data'
+          ? { type: 'segment', src: r.source.data, key: r.source.key ?? '', slot: r.slot && `${sender.tab?.id}:${sender.frameId}:${r.slot}` }
+          : { type: 'segment', src: r.source.url, key: r.source.url };
+      toOffscreen<SegmentResponse>(job).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
+      return true;
+    }
     case 'count':
       if (sender.tab?.id != null && sender.frameId === 0) {
         const n = msg.hidden as number;

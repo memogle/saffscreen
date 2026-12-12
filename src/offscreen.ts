@@ -7,7 +7,9 @@ import '@tensorflow/tfjs-backend-webgl';
 import '@tensorflow/tfjs-backend-cpu';
 import { setWasmPaths } from '@tensorflow/tfjs-backend-wasm';
 import { loadGraphModel, type GraphModel } from '@tensorflow/tfjs-converter';
-import { CLASS_ORDER, type ClassifyResponse, type OffscreenClassify, type Scores } from './shared';
+import { CLASS_ORDER, type ClassifyResponse, type OffscreenClassify, type OffscreenSegment, type Scores, type SegmentResponse } from './shared';
+import { getSegmenter, skinMask, type SkinMask } from './segmenter';
+import { softwareGL } from './gpu';
 
 const SIZE = 224;
 const MODEL_URL = chrome.runtime.getURL('models/mobilenet_v2_mid/model.json');
@@ -21,19 +23,6 @@ const MAX_BYTES = 20 * 1024 * 1024;
 const SAFE: Scores = { drawing: 0, hentai: 0, neutral: 1, porn: 0, sexy: 0, skin: 0 };
 
 let modelPromise: Promise<GraphModel> | null = null;
-
-/** True when WebGL is backed by a software rasterizer (no usable GPU). */
-function softwareGL(): boolean {
-  try {
-    const gl = new OffscreenCanvas(1, 1).getContext('webgl2');
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const renderer = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
-    return /swiftshader|llvmpipe|softpipe|basic render|software/i.test(renderer);
-  } catch {
-    return true;
-  }
-}
 
 async function tryBackend(name: string): Promise<boolean> {
   try {
@@ -116,8 +105,8 @@ function cacheSet(key: string, v: Scores) {
 
 // ---- Decoding ----
 
-async function decode(job: OffscreenClassify): Promise<ImageBitmap | 'skip'> {
-  const res = await fetch(job.src, {
+async function fetchBlob(src: string): Promise<Blob> {
+  const res = await fetch(src, {
     credentials: 'include',
     cache: 'force-cache',
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -125,6 +114,11 @@ async function decode(job: OffscreenClassify): Promise<ImageBitmap | 'skip'> {
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const blob = await res.blob();
   if (blob.size > MAX_BYTES) throw new Error('too large');
+  return blob;
+}
+
+async function decode(job: OffscreenClassify): Promise<ImageBitmap | 'skip'> {
+  const blob = await fetchBlob(job.src);
   // Vector graphics are icons/logos in practice and can't be decoded here.
   if (blob.type.includes('svg')) return 'skip';
   const opts: ImageBitmapOptions = { resizeWidth: SIZE, resizeHeight: SIZE, resizeQuality: 'medium' };
@@ -266,7 +260,47 @@ async function runBatch(batch: Job[]) {
   });
 }
 
-chrome.runtime.onMessage.addListener((msg: OffscreenClassify | { target: 'offscreen'; type: 'ping' }, _sender, sendResponse) => {
+// ---- Skin segmentation (regional blur) ----
+
+const maskCache = new Map<string, SkinMask>();
+let segChain: Promise<unknown> = Promise.resolve();
+/** For video frames only the newest request per slot matters. */
+const latestSlot = new Map<string, number>();
+let segSeq = 0;
+
+async function segment(req: OffscreenSegment): Promise<SegmentResponse> {
+  if (req.key) {
+    const hit = maskCache.get(req.key);
+    if (hit) return { ok: true, mask: hit };
+  }
+  const seq = ++segSeq;
+  if (req.slot) latestSlot.set(req.slot, seq);
+  const run = segChain.then(async (): Promise<SegmentResponse> => {
+    if (req.slot && latestSlot.get(req.slot) !== seq) return { ok: false, error: 'stale' };
+    const blob = await fetchBlob(req.src);
+    if (blob.type.includes('svg')) return { ok: true, mask: { w: 1, h: 1, data: 'AA==', coverage: 0 } };
+    const probe = await createImageBitmap(blob);
+    const k = Math.min(1, 512 / Math.max(probe.width, probe.height));
+    const bmp = k < 1
+      ? await createImageBitmap(probe, { resizeWidth: Math.round(probe.width * k), resizeHeight: Math.round(probe.height * k), resizeQuality: 'medium' })
+      : probe;
+    try {
+      const mask = await skinMask(bmp);
+      if (req.key) {
+        maskCache.set(req.key, mask);
+        if (maskCache.size > 1000) maskCache.delete(maskCache.keys().next().value!);
+      }
+      return { ok: true, mask };
+    } finally {
+      bmp.close();
+      probe.close();
+    }
+  });
+  segChain = run.catch(() => undefined);
+  return run.catch((e) => ({ ok: false, error: String(e) }));
+}
+
+chrome.runtime.onMessage.addListener((msg: OffscreenClassify | OffscreenSegment | { target: 'offscreen'; type: 'ping' }, _sender, sendResponse) => {
   if (msg?.target !== 'offscreen') return false;
   if (msg.type === 'ping') {
     getModel().then(
@@ -279,7 +313,11 @@ chrome.runtime.onMessage.addListener((msg: OffscreenClassify | { target: 'offscr
     enqueue(msg).then(sendResponse);
     return true;
   }
+  if (msg.type === 'segment') {
+    segment(msg).then(sendResponse);
+    return true;
+  }
   return false;
 });
 
-void getModel();
+void getModel().then(() => getSegmenter()).catch(() => {});

@@ -7,6 +7,7 @@
 //  - verdicts are cached per URL, in this page and in the classifier,
 //  - videos are sampled about once a second, only while visible and playing.
 
+import { clearAll, remove as removeMask, setMask, setOverlaysHidden } from './overlay';
 import {
   getSettings,
   isUnsafe,
@@ -16,7 +17,10 @@ import {
   type ClassifyResponse,
   type ImageSource,
   type Scores,
+  type SegmentRequest,
+  type SegmentResponse,
   type Settings,
+  type SkinMaskData,
 } from './shared';
 
 type Media = HTMLImageElement | HTMLVideoElement;
@@ -34,6 +38,11 @@ interface Info {
   nextAt: number;
   safeStreak: number;
   tainted?: boolean;
+  // regional blur (videos)
+  segAt: number;
+  segBusy: boolean;
+  segDone: boolean;
+  slot: string;
 }
 
 const SIZE = 224;
@@ -52,6 +61,10 @@ let paused = false;
 let stopped = false;
 
 const infos = new WeakMap<Media, Info>();
+let slotSeq = 0;
+const maskCache = new Map<string, SkinMaskData | null>();
+/** Exposed skin smaller than this share of the image is left alone. */
+const MIN_COVERAGE = 0.004;
 const pageCache = new Map<string, Scores>();
 const hidden = new Set<Media>();
 const visibleVideos = new Set<HTMLVideoElement>();
@@ -65,7 +78,7 @@ const root = document.documentElement;
 function info(el: Media): Info {
   let i = infos.get(el);
   if (!i) {
-    i = { src: '', busy: false, visible: false, nextAt: 0, safeStreak: 0 };
+    i = { src: '', busy: false, visible: false, nextAt: 0, safeStreak: 0, segAt: 0, segBusy: false, segDone: false, slot: String(++slotSeq) };
     infos.set(el, i);
   }
   return i;
@@ -76,6 +89,7 @@ function setState(el: Media, state: State | null) {
   else delete el.dataset.saff;
   if (state === 'nsfw') hidden.add(el);
   else hidden.delete(el);
+  if (state !== 'safe') removeMask(el);
   reportCount();
 }
 
@@ -124,12 +138,12 @@ function likelyReadable(el: Media, src: string): boolean {
 }
 
 /** Draws the element at 224x224 and returns a JPEG data URL, or null if tainted. */
-async function snapshot(el: CanvasImageSource): Promise<string | null> {
-  const canvas = new OffscreenCanvas(SIZE, SIZE);
+async function snapshot(el: CanvasImageSource, w = SIZE, h = SIZE): Promise<string | null> {
+  const canvas = new OffscreenCanvas(w, h);
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) return null;
   try {
-    ctx.drawImage(el, 0, 0, SIZE, SIZE);
+    ctx.drawImage(el, 0, 0, w, h);
     const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
     return await new Promise<string>((resolve, reject) => {
       const r = new FileReader();
@@ -140,6 +154,41 @@ async function snapshot(el: CanvasImageSource): Promise<string | null> {
   } catch {
     return null; // SecurityError: cross-origin pixels
   }
+}
+
+/** Aspect-preserving snapshot for the segmenter. */
+function segSnapshot(el: Media, side: number): Promise<string | null> {
+  const iw = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
+  const ih = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight;
+  if (!iw || !ih) return Promise.resolve(null);
+  const k = Math.min(1, side / Math.max(iw, ih));
+  return snapshot(el, Math.max(1, Math.round(iw * k)), Math.max(1, Math.round(ih * k)));
+}
+
+function wantsRegional(el: Media): boolean {
+  if (!settings?.regional) return false;
+  const r = el.getBoundingClientRect();
+  return r.width >= 80 && r.height >= 80;
+}
+
+async function segment(req: Omit<SegmentRequest, 'type'>): Promise<SegmentResponse> {
+  return (await send<SegmentResponse>({ type: 'segment', ...req })) ?? { ok: false, error: 'no response' };
+}
+
+/** Finds exposed skin in a cleared image and lays the regional blur over it. */
+async function regionalImage(img: HTMLImageElement, src: string, readable: boolean): Promise<void> {
+  let mask = maskCache.get(src);
+  if (mask === undefined) {
+    let res: SegmentResponse | null = null;
+    if (readable) {
+      const data = await segSnapshot(img, 384);
+      if (data) res = await segment({ source: { kind: 'data', data, key: src.startsWith('blob:') ? undefined : src } });
+    }
+    if (!res && /^https?:/i.test(src)) res = await segment({ source: { kind: 'url', url: src } });
+    mask = res?.ok && res.mask.coverage >= MIN_COVERAGE ? res.mask : null;
+    maskCache.set(src, mask);
+  }
+  if (mask && srcOf(img) === src) setMask(img, mask);
 }
 
 async function classify(source: ImageSource, priority: number): Promise<ClassifyResponse> {
@@ -171,9 +220,11 @@ function queueImage(img: HTMLImageElement) {
     return;
   }
   const cached = pageCache.get(src);
-  if (cached) {
+  if (cached && (!settings?.regional || maskCache.has(src) || verdict(cached) === 'nsfw' || (cached.skin ?? 1) < 0.03 || !wantsRegional(img))) {
     i.src = src;
     i.scores = cached;
+    const m = maskCache.get(src);
+    if (m && verdict(cached) === 'safe' && settings?.regional) setMask(img, m);
     setState(img, verdict(cached));
     return;
   }
@@ -211,7 +262,13 @@ async function runImage(img: HTMLImageElement, src: string) {
       pageCache.set(src, res.scores);
       i.scores = res.scores;
       img.dataset.saffWhy = why(res.scores);
-      if (!i.pinned) setState(img, verdict(res.scores));
+      const state = verdict(res.scores);
+      // Keep it fully blurred until any exposed skin has been masked.
+      if (state === 'safe' && !i.pinned && wantsRegional(img) && (res.scores.skin ?? 1) >= 0.03) {
+        await regionalImage(img, src, likelyReadable(img, src));
+        if (stopped || srcOf(img) !== src) return;
+      }
+      if (!i.pinned) setState(img, state);
     } else if (res && !res.ok && res.error === 'busy') {
       i.src = ''; // retry when it scrolls into view again
     } else if (!i.pinned) {
@@ -284,13 +341,43 @@ async function sampleVideo(v: HTMLVideoElement) {
       i.safeStreak++;
       // Hide at once, but un-hide only after two clean frames in a row, so a
       // scene doesn't flicker back on a single lucky frame.
-      if (v.dataset.saff !== 'nsfw' || i.safeStreak >= 2) setState(v, 'safe');
+      if (v.dataset.saff !== 'nsfw' || i.safeStreak >= 2) {
+        // With regional blur, mask exposed skin before the first un-blur.
+        if (!i.segDone && !i.tainted && wantsRegional(v)) await sampleSeg(v);
+        if (stopped || i.pinned) return;
+        setState(v, 'safe');
+        i.segAt = 0;
+      }
     }
     const s = res.scores;
     const risky = s.porn + s.hentai + s.sexy;
     scheduleVideo(v, state === 'nsfw' || risky > 0.3 ? 600 : risky < 0.08 ? 1500 : 1000);
   } finally {
     i.busy = false;
+  }
+}
+
+/** Updates the regional skin mask of a playing video (several times a second). */
+async function sampleSeg(v: HTMLVideoElement) {
+  const i = info(v);
+  if (i.segBusy) return;
+  i.segBusy = true;
+  try {
+    const data = await segSnapshot(v, 256);
+    if (!data) {
+      i.tainted = true;
+      return;
+    }
+    const res = await segment({ source: { kind: 'data', data }, slot: i.slot });
+    if (stopped || !res.ok) return;
+    i.segDone = true;
+    const show = settings?.regional && res.mask.coverage >= MIN_COVERAGE && v.dataset.saff !== 'nsfw' && !i.pinned;
+    if (show) setMask(v, res.mask);
+    else removeMask(v);
+  } finally {
+    i.segBusy = false;
+    // Paused: one update until the next seek/play. Playing: as fast as the model allows.
+    i.segAt = v.paused ? Infinity : performance.now() + 120;
   }
 }
 
@@ -306,14 +393,15 @@ function videoTick() {
         continue;
       }
       const i = info(v);
-      if (i.busy || i.pinned || now < i.nextAt) continue;
       if (v.readyState < 2) continue; // no frame yet
+      if (settings?.regional && v.dataset.saff === 'safe' && !i.tainted && !i.segBusy && now >= i.segAt && wantsRegional(v)) void sampleSeg(v);
+      if (i.busy || i.pinned || now < i.nextAt) continue;
       // A paused video only needs a look when its frame changes (seek/play).
       if (v.paused && v.dataset.saff && i.nextAt !== 0) continue;
       void sampleVideo(v);
     }
   }
-  videoTimer = window.setTimeout(videoTick, VIDEO_TICK_MS);
+  videoTimer = window.setTimeout(videoTick, settings?.regional ? 60 : VIDEO_TICK_MS);
 }
 function startVideoLoop() {
   if (!videoTimer) videoTimer = window.setTimeout(videoTick, 0);
@@ -327,9 +415,11 @@ function onVideoEvent(e: Event) {
     const i = info(v);
     i.tainted = undefined;
     i.safeStreak = 0;
+    i.segDone = false;
     if (!i.pinned) setState(v, null);
   }
   info(v).nextAt = 0; // check this frame now
+  info(v).segAt = 0;
   startVideoLoop();
 }
 
@@ -507,6 +597,22 @@ function applySettings(s: Settings) {
   const off = !s.enabled || s.disabledSites.some((site) => siteMatches(host, site));
   root.style.setProperty('--saff-blur', `${s.blur}px`);
   setPaused(off);
+  if (prev && prev.regional !== s.regional) {
+    if (!s.regional) clearAll();
+    else {
+      // Re-run visible images through the (cached) pipeline to add masks.
+      document.querySelectorAll<Media>('img,video').forEach((el) => {
+        const i = infos.get(el);
+        if (!i || i.pinned) return;
+        i.segDone = false;
+        i.segAt = 0;
+        if (el instanceof HTMLImageElement && el.dataset.saff === 'safe') {
+          i.src = '';
+          if (i.visible) queueImage(el);
+        }
+      });
+    }
+  }
   // Sensitivity changed: re-decide everything we already scored, no model run needed.
   if (prev && prev.sensitivity !== s.sensitivity) {
     for (const el of document.querySelectorAll<Media>('img,video')) {
@@ -521,6 +627,7 @@ function setPaused(p: boolean) {
   if (p) root.setAttribute('data-saff-off', '');
   else root.removeAttribute('data-saff-off');
   shadowStyles.forEach((s) => (s.disabled = p));
+  setOverlaysHidden(p);
   if (!p) {
     document.querySelectorAll<HTMLImageElement>('img').forEach((img) => {
       if (info(img).visible) queueImage(img);
@@ -544,6 +651,7 @@ function shutdown() {
   mo.disconnect();
   io.disconnect();
   clearTimeout(videoTimer);
+  clearAll();
   document.removeEventListener('load', onLoad, true);
   document.removeEventListener('error', onError, true);
   document.removeEventListener('contextmenu', onContextMenu, true);

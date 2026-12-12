@@ -44,6 +44,7 @@ const page = `<!doctype html><meta charset=utf-8><title>SafEkran test</title>
 ${imgs.map((n) => `<img id="same-${n}" src="${A}/${n}.jpg">`).join('\n')}
 ${imgs.map((n) => `<img id="cross-${n}" src="${B}/${n}.jpg">`).join('\n')}
 <video id=vid src="${A}/clip.mp4" muted autoplay loop playsinline></video>
+<video id=vid2 src="${A}/people.mp4" muted autoplay loop playsinline></video>
 <div style="height:4000px"></div>
 <img id=lazy src="${A}/beach.jpg?lazy">
 `;
@@ -121,6 +122,26 @@ const scores = await sw.evaluate(async (urls) => {
 }, imgs.map((n) => `${A}/${n}.jpg`));
 console.table(scores);
 
+// Regional blur: the beach photo (bare arms and legs) gets a skin-shaped patch.
+const patch = await p.evaluate(() => {
+  const layer = document.querySelector('[data-saff-layer]');
+  const patches = layer ? [...layer.querySelectorAll(':scope > div > div')] : [];
+  return { count: patches.length, mask: patches[0]?.style.maskImage?.slice(0, 30), filter: patches[0] && getComputedStyle(patches[0]).backdropFilter };
+});
+console.log('regional patches:', JSON.stringify(patch));
+if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT.replace('.png', '-page.png') });
+if (!patch.count) errors.push('expected a regional blur patch over the beach photo');
+
+// Regional blur follows a playing video too.
+await p.waitForFunction(() => {
+  const v = document.getElementById('vid2').getBoundingClientRect();
+  return [...document.querySelectorAll('[data-saff-layer] > div')].some((c) => {
+    const r = c.getBoundingClientRect();
+    return Math.abs(r.left - v.left) < 2 && Math.abs(r.top - v.top) < 2;
+  });
+}, null, { timeout: 15000 });
+console.log('regional patch over playing video: yes');
+
 // Alt+click toggles.
 await p.evaluate(() => window.scrollTo(0, 0));
 await p.click('#same-sculpture', { modifiers: ['Alt'] });
@@ -138,6 +159,12 @@ await pop.waitForFunction(() => !document.getElementById('model-status').textCon
 console.log('popup:', await pop.textContent('#model-status'));
 if (process.env.SHOT) await pop.screenshot({ path: process.env.SHOT });
 await pop.close();
+
+// Turning regional blur off removes the patches.
+await sw.evaluate(() => chrome.storage.sync.set({ regional: false }));
+await p.waitForFunction(() => !document.querySelector('[data-saff-layer] div'), null, { timeout: 5000 });
+console.log('regional off: patches removed');
+await sw.evaluate(() => chrome.storage.sync.set({ regional: true }));
 
 // Turning protection off removes the blur in open tabs.
 await sw.evaluate(() => chrome.storage.sync.set({ enabled: false }));
