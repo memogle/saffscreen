@@ -46,6 +46,8 @@ export interface SkinMap {
   patches: SkinPatch[];
   /** Bare body skin / (bare body skin + clothes): how much of the bodies is uncovered. */
   bareRatio: number;
+  /** Bounding box of everything that is not background (people), normalized; null if none. */
+  person: { x: number; y: number; w: number; h: number } | null;
 }
 
 export interface SkinPatch {
@@ -92,6 +94,24 @@ export async function skinMap(bmp: ImageBitmap): Promise<SkinMap> {
     else if (src[i] === CLOTHES) clothesPx++;
   }
   const patches = skinPatches(src, w, h);
+  // Person box: rows/columns where at least 2% of the pixels are not background.
+  const rows = new Uint32Array(h);
+  const cols = new Uint32Array(w);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++)
+      if (src[y * w + x] !== 0) {
+        rows[y]++;
+        cols[x]++;
+      }
+  const firstLast = (a: Uint32Array, len: number, min: number): [number, number] | null => {
+    let f = -1;
+    let l = -1;
+    for (let i = 0; i < a.length; i++) if (a[i] >= min) (f < 0 && (f = i), (l = i));
+    return f < 0 ? null : [f / len, (l + 1) / len];
+  };
+  const ry = firstLast(rows, h, Math.max(2, w * 0.02));
+  const rx = firstLast(cols, w, Math.max(2, h * 0.02));
+  const person = ry && rx ? { x: rx[0], y: ry[0], w: rx[1] - rx[0], h: ry[1] - ry[0] } : null;
   cat.close();
   result.close();
   const query = (sat: Uint32Array, x0: number, y0: number, x1: number, y1: number) => {
@@ -108,6 +128,7 @@ export async function skinMap(bmp: ImageBitmap): Promise<SkinMap> {
     share: (x0, y0, x1, y1) => query(skin, x0, y0, x1, y1),
     hair: (x0, y0, x1, y1) => query(hair, x0, y0, x1, y1),
     patches,
+    person,
     bareRatio: bodyPx / (bodyPx + clothesPx || 1),
   };
 }

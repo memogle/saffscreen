@@ -277,39 +277,78 @@ export async function revealingRegions(bmp: ImageBitmap, suggestive = 0, fast = 
   notes.push(`kadın ${women ? 'var' : 'yok'} (beden ${bodyCues.length}, nsfw ${suggestive.toFixed(2)})`);
   if (!women) return done([], false);
 
-  // Bare-skin areas on women: arms, legs, chest, midriff, back. A hand is
-  // smaller than a face, a bare forearm or leg is bigger.
-  const womanFaces = faces.filter((f) => womanFace.get(f));
-  const faceArea = womanFaces.length ? Math.max(...womanFaces.map((f) => (f.w * f.h) / (W * H))) : 0;
-  const minArea = Math.max(0.006, faceArea * 0.9);
-  const areas: Region[] = [];
-  let largest = 0;
-  for (const p of skin.patches) {
-    if (p.area < minArea) break;
-    if (!belongsToWoman(p.x + p.w / 2, p.y + p.h / 2)) continue;
-    areas.push({ x: p.x, y: p.y, w: p.w, h: p.h });
-    largest = Math.max(largest, p.area);
-    notes.push(`açık alan ${(p.area * 100).toFixed(1)}%`);
-  }
-  // Cleavage under a dress strap etc. that the skin patches can miss.
-  for (const b of dets) {
-    if (b.label !== 'FEMALE_BREAST_COVERED' || b.score < 0.35) continue;
-    const z = grow(b, 0.1, 0.6, 0.1, 0);
-    const share = skin.share(z.x / W, z.y / H, (z.x + z.w) / W, (z.y + z.h) / H);
-    if (share >= 0.2 && belongsToWoman((b.x + b.w / 2) / W, (b.y + b.h / 2) / H)) {
-      const g = grow(b, 0.25, 0.6, 0.25, 0.1);
-      areas.push({ x: g.x / W, y: g.y / H, w: g.w / W, h: g.h / H });
-      notes.push(`dekolte ten ${(share * 100).toFixed(0)}%`);
+  // What counts (Mehmet's rule): cleavage, sleeveless/strappy tops, bare
+  // midriff, miniskirts/shorts (bare thighs), swimwear, lingerie. A bare face,
+  // hands, hair or forearms alone do not. Any one of these hides the picture.
+  const reasons: string[] = [];
+  const zone = (x0: number, y0: number, x1: number, y1: number) => skin.share(x0 / W, y0 / H, x1 / W, y1 / H);
+  const pct = (v: number) => `${(v * 100).toFixed(0)}%`;
+
+  // Body boxes that belong to a woman (or to a faceless body).
+  const own = (d: Det) => belongsToWoman((d.x + d.w / 2) / W, (d.y + d.h / 2) / H) && !anyMaleBody;
+  for (const d of dets) {
+    if (!own(d)) continue;
+    if (d.label === 'FEMALE_BREAST_COVERED' && d.score >= 0.35) {
+      const z = grow(d, 0.1, 0.6, 0.1, 0);
+      const sh = zone(z.x, z.y, z.x + z.w, z.y + z.h);
+      if (sh >= 0.2) reasons.push(`dekolte (göğüs ${d.score.toFixed(2)}, ten ${pct(sh)})`);
+    }
+    if (d.label === 'BELLY_EXPOSED' && d.score >= 0.45) reasons.push(`açık göbek ${d.score.toFixed(2)}`);
+    if (d.label === 'ARMPITS_EXPOSED' && d.score >= 0.45) {
+      const z = grow(d, 0.3, 0.3, 0.3, 0.3);
+      const sh = zone(z.x, z.y, z.x + z.w, z.y + z.h);
+      if (sh >= 0.2) reasons.push(`sıfır kol (koltuk altı ${d.score.toFixed(2)})`);
+    }
+    if ((d.label === 'BUTTOCKS_COVERED' || d.label === 'FEMALE_GENITALIA_COVERED') && d.score >= 0.45) {
+      const z = grow(d, 0.3, 0, 0.3, 0.6);
+      const sh = zone(z.x, z.y, z.x + z.w, z.y + z.h);
+      if (sh >= 0.3) reasons.push(`mayo / iç çamaşırı (ten ${pct(sh)})`);
     }
   }
-  // One small bare patch alone (a hand, a V-neck) is not worth a spot.
-  if (areas.length === 1 && !notes.some((n) => n.startsWith('dekolte')) && largest < 0.025) areas.length = 0;
-  const merged = mergeRegions(areas);
-  const bare = faces.length && faces.some((f) => !womanFace.get(f)) ? 0 : skin.bareRatio;
-  notes.push(`açık oran ${(bare * 100).toFixed(0)}%`);
-  // Several bare areas (cleavage + midriff, arms + legs...) or mostly bare: hide it all.
-  const whole = areas.length >= 2 || bare >= 0.35;
-  return done(whole ? [] : merged, whole);
+
+  // Zones measured from each woman's face (a standing adult is ~7.5 heads tall).
+  for (const f of faces) {
+    if (!womanFace.get(f)) continue;
+    const cx = f.x + f.w / 2;
+    const fw = f.w;
+    const fh = f.h;
+    const top = f.y;
+    const neck = zone(cx - 0.75 * fw, top + 1.25 * fh, cx + 0.75 * fw, top + 2.1 * fh);
+    if (neck >= 0.4) reasons.push(`dekolte (boyun altı ten ${pct(neck)})`);
+    const lShoulder = zone(cx - 1.9 * fw, top + 1.15 * fh, cx - 0.8 * fw, top + 1.9 * fh);
+    const rShoulder = zone(cx + 0.8 * fw, top + 1.15 * fh, cx + 1.9 * fw, top + 1.9 * fh);
+    if (Math.max(lShoulder, rShoulder) >= 0.45) reasons.push(`çıplak omuz (ten ${pct(Math.max(lShoulder, rShoulder))})`);
+    const belly = zone(cx - 0.9 * fw, top + 2.9 * fh, cx + 0.9 * fw, top + 3.8 * fh);
+    if (belly >= 0.45) reasons.push(`açık göbek (ten ${pct(belly)})`);
+    // Thighs: hip to knee. Only when the picture shows that far down.
+    // (NudeNet's face box is ~3/4 of a head: hips ~5, knees ~7.5 face boxes down.)
+    if ((top + 5.6 * fh) / H < 0.97) {
+      const thigh = zone(cx - 1.4 * fw, top + 5.2 * fh, cx + 1.4 * fw, Math.min(H, top + 7.4 * fh));
+      notes.push(`uyluk ${pct(thigh)}`);
+      if (thigh >= 0.35) reasons.push(`mini etek / şort (uyluk ten ${pct(thigh)})`);
+    }
+  }
+
+  // Faceless body shots (product photos cut at the neck): use the body's box.
+  if (!womanFaces().length && skin.person) {
+    const p = skin.person;
+    const band = (a: number, b: number) => skin.share(p.x, p.y + a * p.h, p.x + p.w, p.y + b * p.h);
+    const upper = band(0, 0.3);
+    const thighs = band(0.45, 0.72);
+    if (thighs >= 0.3 && p.h >= 0.6) reasons.push(`mini etek / şort (yüzsüz, uyluk ten ${pct(thighs)})`);
+    if (upper >= 0.4) reasons.push(`açık üst beden (yüzsüz, ten ${pct(upper)})`);
+  }
+
+  // The NSFW model is fairly sure this is suggestive and there is a woman: when unsure, cover.
+  if (suggestive >= 0.55) reasons.push(`kışkırtıcı ${suggestive.toFixed(2)}`);
+  if (skin.bareRatio >= 0.35 && faces.every((f) => womanFace.get(f))) reasons.push(`çoğu açık (${pct(skin.bareRatio)})`);
+
+  notes.push(reasons.length ? `UYGUNSUZ: ${reasons.join(', ')}` : 'uygun');
+  return done([], reasons.length > 0);
+
+  function womanFaces() {
+    return faces.filter((f) => womanFace.get(f));
+  }
 }
 
 /** Merge heavily overlapping ellipses so one person gets one soft patch. */

@@ -32,11 +32,6 @@ function render() {
   $('level-help').textContent = HELP[settings.sensitivity];
   $<HTMLInputElement>('blur').value = String(settings.blur);
   $('blur-value').textContent = `${settings.blur}px`;
-  $<HTMLInputElement>('spot-scale').value = String(Math.round(settings.spotScale * 100));
-  $('scale-value').textContent = `%${Math.round(settings.spotScale * 100)}`;
-  $<HTMLInputElement>('feather').value = String(settings.feather);
-  $('feather-value').textContent = `%${settings.feather}`;
-  document.querySelectorAll<HTMLElement>('.regional-only').forEach((el) => (el.style.opacity = settings.regional ? '' : '0.45'));
   $('host').textContent = host || 'Bu sayfada kullanılamaz';
   const btn = $<HTMLButtonElement>('site-toggle');
   btn.disabled = !host;
@@ -70,8 +65,6 @@ async function init() {
     el.addEventListener('change', () => save(patch(Number(el.value))));
   };
   slider('blur', (v) => ({ blur: v }));
-  slider('spot-scale', (v) => ({ spotScale: v / 100 }));
-  slider('feather', (v) => ({ feather: v }));
   $('site-toggle').addEventListener('click', () => {
     if (!host) return;
     const sites = siteOff()

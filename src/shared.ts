@@ -9,12 +9,8 @@ export interface Settings {
   blur: number;
   /** Hostnames (e.g. "example.com") where SafEkran is switched off. */
   disabledSites: string[];
-  /** In images the NSFW model cleared, softly blur revealing regions on women (cleavage, bikini...). */
+  /** Also hide pictures the NSFW model cleared when a woman wears revealing clothing (cleavage, sleeveless, miniskirt, swimwear...). */
   regional: boolean;
-  /** Regional spot size: 1 = the found region, 2 = twice as wide and tall. */
-  spotScale: number;
-  /** Regional spot edge softness, 0 (hard) .. 100 (all fade). */
-  feather: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -23,8 +19,6 @@ export const DEFAULT_SETTINGS: Settings = {
   blur: 28,
   disabledSites: [],
   regional: true,
-  spotScale: 1.4,
-  feather: 45,
 };
 
 export async function getSettings(): Promise<Settings> {

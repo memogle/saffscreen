@@ -10,11 +10,11 @@ Görseller cihazınızda çalışan yapay zekâ modelleriyle (NSFWJS MobileNetV2
 2. Ekrana yakın olan görseller modele gönderilir. Temiz çıkanların bulanıklığı kalkar, müstehcen olanlar bulanık kalır.
 3. Videolarda, video oynarken ve ekrandayken saniyede yaklaşık bir kare incelenir. Uygunsuz bir kare görüldüğü an video bulanıklaşır; iki temiz kare üst üste gelince açılır.
 
-4. **Bölgesel kapatma** (varsayılan açık): temiz çıkan görsel ve videolarda bir vücut bölgesi dedektörü (NudeNet) ve bir ten/saç bölütleyici (MediaPipe) birlikte çalışır:
-   - Önce görselde **kadın olup olmadığına** bakılır: çenenin altına inen uzun saçlı bir kadın yüzü, kadına özgü vücut bölgeleri (göğüs, kalça) ya da yüz görünmüyorsa NSFW modelinin "kışkırtıcı" puanı. Erkeklerde hiçbir şey kapatılmaz (dedektörün yüz cinsiyeti erkeklerde sık yanıldığı için saç kontrolü şarttır).
-   - Kadının **açık bölgeleri** sayılır: çıplak kol, bacak, omuz, göbek, sırt ve dekolte. **Birden fazla açık bölge** varsa ya da vücudun büyük kısmı açıksa görselin **tamamı** bulanıklaşır. Tek bir açık bölge varsa sadece o bölgeye kenarları yumuşak, geniş bir bulanıklık konur.
-   - Videoda bu kontrol model ne kadar hızlıysa o sıklıkla tekrarlanır; bulanık bölge kişiyle birlikte kayar ve ancak birkaç karede üst üste bulunmazsa kalkar.
-   - Yama görselin hemen yanına eklenir, sayfanın düğme ve ikonlarının altında kalır, tıklamaları engellemez.
+4. **Kadında açıklık kontrolü** (varsayılan açık): NSFW modelinin temiz bulduğu görsellere ikinci bir bakış. Bir vücut bölgesi dedektörü (NudeNet) ve ten/saç bölütleyici (MediaPipe) birlikte çalışır:
+   - Önce görselde **kadın olup olmadığına** bakılır: çenenin altına inen uzun saçlı bir kadın yüzü, kadına özgü vücut bölgeleri ya da (yüz görünmüyorsa) NSFW modelinin "kışkırtıcı" puanı. Erkeklerde hiçbir şey kapatılmaz.
+   - Kadında şunlardan **biri bile** varsa görselin **tamamı** kapatılır: göğüs dekoltesi, sıfır kol / askılı üst (çıplak omuz, koltuk altı), açık göbek, mini etek / şort (çıplak uyluk), mayo, bikini, iç giyim. Yüz, eller, saç ve kısa kol tek başına sorun sayılmaz.
+   - Ürün adında ya da görselin açıklamasında *gecelik, bikini, mayo, iç çamaşırı, sütyen, külot, tanga, jartiyer, babydoll...* geçiyorsa (ve "erkek" geçmiyorsa) görsel model çalışmadan hemen kapatılır.
+   - **Videolar:** kapak görseli (poster) oynatmadan önce incelenir; video oynarken de saniyede yaklaşık bir kare kontrol edilir. Uygunsuz bulunan video bulanıklaşır ve **durdurulur**; siz Alt + tık ile açana kadar tekrar oynamaz.
 
 Hızlı kalması için:
 
@@ -26,7 +26,7 @@ Hızlı kalması için:
 
 ## Kullanım
 
-- **Araç çubuğu simgesi:** aç/kapat, bölgesel kapatma, hassasiyet (Düşük / Orta / Yüksek), bulanıklık şiddeti, bölgesel bulanıklık genişliği, kenar dağınıklığı, “bu sitede kapat”.
+- **Araç çubuğu simgesi:** aç/kapat, kadında açıklık kontrolü, hassasiyet (Düşük / Orta / Yüksek), bulanıklık şiddeti, “bu sitede kapat”.
 - **Alt + tık:** tek bir görseli ya da videoyu aç/kapat.
 - **Sağ tık → “SafEkran: bunu göster / gizle”.**
 - Simgedeki sayı, o sekmede gizlenen öğe sayısıdır.
@@ -63,9 +63,8 @@ static/            manifest, popup, CSS, simgeler (dist/ içine aynen kopyalanı
 src/content.ts     sayfadaki görselleri/videoları bulur, karar verir, bulanıklığı açar
 src/background.ts  servis çalışanı: içerik betiğini kaydeder, sınıflandırıcıya iletir, sağ tık menüsü
 src/offscreen.ts   gizli sayfa: yapay zekâ modelleri burada çalışır
-src/detector.ts    açık bölge dedektörü (NudeNet, onnxruntime-web)
+src/detector.ts    kadında açıklık kararı (NudeNet, onnxruntime-web)
 src/segmenter.ts   ten oranı ölçümü (MediaPipe)
-src/overlay.ts     yumuşak kenarlı bölgesel bulanıklık yamaları
 src/popup.ts       ayarlar penceresi
 src/shared.ts      ayarlar, eşik değerleri, mesaj tipleri
 scripts/           derleme, modeli npm paketinden çıkarma, uçtan uca test
@@ -78,7 +77,7 @@ scripts/           derleme, modeli npm paketinden çıkarma, uçtan uca test
 - CSS arka plan görselleri (`background-image`) ve `<canvas>` ile çizilen içerik şimdilik incelenmez.
 - Kaynağı başka bir siteden gelen ve CORS izni olmayan videolarda kare okunamadığı için sekmenin ekran görüntüsü kullanılır (saniyede en fazla bir). Bu tür videolar ilk karede bulanık başlamaz.
 - Bir görselin neden gizlendiğini görmek için öğeyi Geliştirici Araçları'nda inceleyin: `data-saff-why` özelliği modelin puanlarını gösterir.
-- Bölgesel kapatma yüzü görünmeyen kareleri (sadece bacak, ayakkabı reklamı gibi) ve uzaktan çekilmiş küçük insanları çoğu zaman kaçırır. Kısa etek / sadece açık bacak bu modda kapatılmaz. Kısa saçlı ya da saçını toplamış kadınlarda askılı/dekolte bölgesi kaçabilir.
+- Açıklık kontrolü uzaktan çekilmiş küçük insanları ve yüzü görünmeyen, kışkırtıcılık puanı düşük kareleri kaçırabilir. Kısa saçlı ya da saçını toplamış kadınlar erkek sanılabilir. Oturan kişilerde mini etek ölçümü şaşabilir.
 - Ekran kartı yoksa dedektör ve bölütleyici görsel başına ~0,6–0,8 sn sürer (videoda saniyede 1–2 güncelleme); temiz görseller o süre boyunca bulanık bekler. WebGPU olan bilgisayarlarda çok daha hızlıdır.
 - Model mükemmel değildir; yanlış pozitif/negatif olabilir. Tek tek düzeltmek için Alt + tık kullanılabilir.
 

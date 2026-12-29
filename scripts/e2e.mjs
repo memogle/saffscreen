@@ -132,38 +132,48 @@ console.table(scores);
 // Regional blur: every cleared photo with skin goes through the detector.
 await p.waitForFunction(() => document.getElementById('same-beach').dataset.saffRegions, null, { timeout: 15000 });
 console.log('regions (beach):', await p.evaluate(() => document.getElementById('same-beach').dataset.saffRegions));
+// Product names: lingerie/swimwear words hide the picture; men's products don't.
+await p.evaluate((A) => {
+  const add = (id, name) => {
+    const a = document.createElement('a');
+    a.innerHTML = `<img id=${id} src="${A}/shop.jpg?${id}" style="width:150px"><span>${name}</span>`;
+    document.body.prepend(a);
+  };
+  add('kw-yes', 'Blizard Kadın Siyah Dantelli Gecelik Takımı');
+  add('kw-men', 'Erkek Mayo Şort Lacivert');
+  window.scrollTo(0, 0);
+}, A);
+await p.waitForFunction(() => ['kw-yes', 'kw-men'].every((id) => document.getElementById(id).dataset.saff), null, { timeout: 15000 });
+const kw = await p.evaluate(() => ['kw-yes', 'kw-men'].map((id) => `${id}: ${document.getElementById(id).dataset.saff} (${document.getElementById(id).dataset.saffWhy})`));
+console.log('product names:', kw.join(' | '));
+if (!kw[0].includes('nsfw') || !kw[0].includes('gecelik')) errors.push('expected "gecelik" in a product name to hide the picture');
+if (kw[1].includes('ürün adı')) errors.push('a men\'s product name must not hide the picture');
+
 if (hasPriv) {
-  await p.evaluate(() => document.getElementById('regional').scrollIntoView());
-  await p.waitForFunction(() => document.getElementById('regional').dataset.saffRegions, null, { timeout: 20000 });
-  const patch = await p.evaluate(() => {
-    const img = document.getElementById('regional');
-    const box = img.nextElementSibling?.localName === 'saff-patch' ? img.nextElementSibling : null;
-    const spot = box?.firstElementChild;
-    const r = box?.getBoundingClientRect(), i = img.getBoundingClientRect();
-    return {
-      why: img.dataset.saffRegions,
-      spots: box?.children.length ?? 0,
-      aligned: !!r && Math.abs(r.left - i.left) < 2 && Math.abs(r.top - i.top) < 2,
-      filter: spot && getComputedStyle(spot).backdropFilter,
-      pointer: box && getComputedStyle(box).pointerEvents,
-    };
-  });
-  console.log('regional patch:', JSON.stringify(patch));
-  if (!patch.spots || !patch.aligned || patch.pointer !== 'none') errors.push('expected a soft patch aligned over test/private/regional.jpg');
-  // Wider spots from the settings.
-  const spotW = () => p.evaluate(() => document.getElementById('regional').nextElementSibling.firstElementChild.getBoundingClientRect().width);
-  const w0 = await spotW();
-  await sw.evaluate(() => chrome.storage.sync.set({ spotScale: 2.2 }));
-  await p.waitForFunction((w) => document.getElementById('regional').nextElementSibling.firstElementChild.getBoundingClientRect().width > w * 1.3, w0, { timeout: 5000 });
-  console.log(`spot width setting: ${Math.round(w0)}px -> ${Math.round(await spotW())}px`);
-  await sw.evaluate(() => chrome.storage.sync.remove('spotScale'));
-  await p.evaluate(() => document.getElementById('whole').scrollIntoView());
-  await p.waitForFunction(() => document.getElementById('whole').dataset.saffRegions, null, { timeout: 20000 });
-  const whole = await p.evaluate(() => document.getElementById('whole').dataset.saff);
-  console.log('several bare areas ->', whole);
-  if (whole !== 'nsfw') errors.push('expected test/private/whole.jpg to be hidden whole');
+  for (const id of ['regional', 'whole']) {
+    await p.evaluate((id) => document.getElementById(id).scrollIntoView(), id);
+    await p.waitForFunction((id) => document.getElementById(id).dataset.saffRegions, id, { timeout: 20000 });
+    const r = await p.evaluate((id) => { const e = document.getElementById(id); return { state: e.dataset.saff, why: e.dataset.saffRegions }; }, id);
+    console.log(`woman check (${id}):`, JSON.stringify(r));
+    if (r.state !== 'nsfw') errors.push(`expected test/private/${id}.jpg to be hidden`);
+  }
+  // A video whose cover picture is revealing is hidden and kept stopped.
+  await p.evaluate((A) => {
+    const v = document.createElement('video');
+    Object.assign(v, { id: 'covered', muted: true, loop: true, playsInline: true, poster: `${A}/private/whole.jpg`, src: `${A}/clip.mp4` });
+    v.style.width = '320px';
+    document.body.prepend(v);
+    window.scrollTo(0, 0);
+  }, A);
+  await p.waitForFunction(() => document.getElementById('covered').dataset.saff === 'nsfw', null, { timeout: 20000 });
+  await p.evaluate(() => document.getElementById('covered').play().catch(() => {}));
+  await p.waitForTimeout(800);
+  const cov = await p.evaluate(() => { const v = document.getElementById('covered'); return { state: v.dataset.saff, paused: v.paused, why: v.dataset.saffWhy }; });
+  console.log('revealing cover:', JSON.stringify(cov));
+  if (cov.state !== 'nsfw' || !cov.paused) errors.push('expected a video with a revealing cover to stay hidden and paused');
+  await p.evaluate(() => document.getElementById('covered').remove());
   if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT.replace('.png', '-page.png') });
-} else console.log('regional patch: skipped (no test/private/regional.jpg)');
+} else console.log('woman check: skipped (no test/private/*.jpg)');
 
 // The regional pass runs on playing videos too (frame by frame).
 await p.evaluate(() => document.getElementById('vid2').scrollIntoView());
@@ -190,8 +200,12 @@ await pop.close();
 
 // Turning regional blur off removes the patches.
 await sw.evaluate(() => chrome.storage.sync.set({ regional: false }));
-await p.waitForFunction(() => !document.querySelector('saff-patch'), null, { timeout: 5000 });
-console.log('regional off: patches removed');
+await p.waitForTimeout(500);
+if (hasPriv) {
+  const st = await p.evaluate(() => document.getElementById('whole').dataset.saff);
+  console.log('woman check off:', st);
+  if (st === 'nsfw') errors.push('turning the woman check off should show pictures it hid');
+}
 await sw.evaluate(() => chrome.storage.sync.set({ regional: true }));
 
 // Turning protection off removes the blur in open tabs.

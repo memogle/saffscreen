@@ -7,7 +7,6 @@
 //  - verdicts are cached per URL, in this page and in the classifier,
 //  - videos are sampled about once a second, only while visible and playing.
 
-import { clearAll, remove as removeMask, setOverlaysHidden, setRegions, setSpotStyle } from './overlay';
 import {
   getSettings,
   isUnsafe,
@@ -38,13 +37,14 @@ interface Info {
   nextAt: number;
   safeStreak: number;
   tainted?: boolean;
-  // regional blur (videos)
+  /** The video's cover picture (poster) is revealing: keep it hidden and stopped. */
+  coverBad?: boolean;
+  coverChecked?: string;
+  // woman check (videos)
   segAt: number;
   segBusy: boolean;
   segDone: boolean;
   slot: string;
-  /** Regional passes in a row that found nothing (video). */
-  emptyStreak: number;
 }
 
 const SIZE = 224;
@@ -78,7 +78,7 @@ const root = document.documentElement;
 function info(el: Media): Info {
   let i = infos.get(el);
   if (!i) {
-    i = { src: '', busy: false, visible: false, nextAt: 0, safeStreak: 0, segAt: 0, segBusy: false, segDone: false, slot: String(++slotSeq), emptyStreak: 0 };
+    i = { src: '', busy: false, visible: false, nextAt: 0, safeStreak: 0, segAt: 0, segBusy: false, segDone: false, slot: String(++slotSeq) };
     infos.set(el, i);
   }
   return i;
@@ -89,7 +89,6 @@ function setState(el: Media, state: State | null) {
   else delete el.dataset.saff;
   if (state === 'nsfw') hidden.add(el);
   else hidden.delete(el);
-  if (state !== 'safe') removeMask(el);
   reportCount();
 }
 
@@ -179,12 +178,10 @@ function suggestive(sc?: Scores): number {
   return sc ? sc.sexy + sc.porn + sc.hentai : 0;
 }
 
-/** Applies a regional verdict: soft spots, or the whole picture hidden. */
+/** Notes why a picture the NSFW model cleared is still hidden. */
 function applyRegional(el: Media, v: RegionVerdict) {
-  if (v.whole) {
-    removeMask(el);
-    el.dataset.saffWhy = `${el.dataset.saffWhy ?? ''} · kadında birden çok açık bölge`.replace(/^ · /, '');
-  } else setRegions(el, v.regions);
+  if (v.whole && !(el.dataset.saffWhy ?? '').includes('kadında açıklık'))
+    el.dataset.saffWhy = `${el.dataset.saffWhy ?? ''} · kadında açıklık`.replace(/^ · /, '');
 }
 
 /** Finds revealing regions in a cleared image. Returns null when it could not look. */
@@ -235,6 +232,14 @@ function queueImage(img: HTMLImageElement) {
     setState(img, 'safe');
     return;
   }
+  // The product name already says what it is (gecelik, bikini, iç çamaşırı...): hide, no model needed.
+  const word = settings?.regional && !isTiny(img) ? revealingWord(img) : null;
+  if (word) {
+    i.src = src;
+    img.dataset.saffWhy = `ürün adı: ${word}`;
+    setState(img, 'nsfw');
+    return;
+  }
   const cached = pageCache.get(src);
   if (cached && (!settings?.regional || regionCache.has(src) || verdict(cached) === 'nsfw' || (cached.skin ?? 1) < 0.03 || !wantsRegional(img))) {
     i.src = src;
@@ -257,6 +262,35 @@ function queueImage(img: HTMLImageElement) {
     return;
   }
   void runImage(img, src);
+}
+
+// Lingerie and swimwear words in product names (Turkish and English). Men's
+// products are skipped ("erkek"); the word must start a word ("mayo", not "mayonez").
+const REVEALING_WORDS =
+  /(?:^|[^\p{L}])(gecelik|babydoll|bikini|mayo(?:su|lar|lu)?|iç ?çamaşır\p{L}*|sütyen|külot|tanga|jartiyer|korse|bralet|bodysuit|lingerie|swimsuit|swimwear|thong|negligee|bra)(?![\p{L}])/iu;
+const MALE_WORDS = /(?:^|[^\p{L}])(erkek|men'?s|man)(?![\p{L}])/iu;
+
+/** Text that describes an image: its alt/title and the product card it sits in. */
+function describingText(img: HTMLImageElement): string {
+  let t = `${img.alt} ${img.title} ${img.getAttribute('aria-label') ?? ''}`;
+  const card = img.closest('a');
+  let node: Element | null = card ?? img.parentElement;
+  for (let k = 0; node && k < 4; k++, node = node.parentElement) {
+    const text = node.textContent ?? '';
+    if (text.length > 400) break;
+    if (text.trim().length > 8) {
+      t += ` ${text}`;
+      break;
+    }
+  }
+  return t.toLocaleLowerCase('tr');
+}
+
+function revealingWord(img: HTMLImageElement): string | null {
+  const t = describingText(img);
+  const m = REVEALING_WORDS.exec(t);
+  if (!m || MALE_WORDS.test(t)) return null;
+  return m[1];
 }
 
 async function runImage(img: HTMLImageElement, src: string) {
@@ -356,12 +390,12 @@ async function sampleVideo(v: HTMLVideoElement) {
     const state = verdict(res.scores);
     if (state === 'nsfw') {
       i.safeStreak = 0;
-      setState(v, 'nsfw');
+      hideVideo(v, why(res.scores));
     } else {
       i.safeStreak++;
       // Hide at once, but un-hide only after two clean frames in a row, so a
       // scene doesn't flicker back on a single lucky frame.
-      if (v.dataset.saff !== 'nsfw' || i.safeStreak >= 2) {
+      if (!i.coverBad && (v.dataset.saff !== 'nsfw' || i.safeStreak >= 2)) {
         // With regional blur, look at the frame before un-blurring: mask
         // exposed skin, or keep it hidden when a woman shows several areas.
         if (!i.tainted && wantsRegional(v) && (!i.segDone || v.dataset.saff === 'nsfw')) {
@@ -382,11 +416,42 @@ async function sampleVideo(v: HTMLVideoElement) {
   }
 }
 
+/** Hides a video and stops playback: a revealing video should not keep playing under the blur. */
+function hideVideo(v: HTMLVideoElement, reason: string) {
+  setState(v, 'nsfw');
+  v.dataset.saffWhy = reason;
+  if (!v.paused) v.pause();
+}
+
+/** Checks a video's cover picture before it plays. A revealing cover hides and stops the video. */
+async function checkPoster(v: HTMLVideoElement) {
+  const i = info(v);
+  const poster = v.poster;
+  if (!poster || i.coverChecked === poster || i.pinned || !/^(https?|data|blob):/i.test(poster)) return;
+  i.coverChecked = poster;
+  const source: ImageSource = /^https?:/i.test(poster) ? { kind: 'url', url: poster } : { kind: 'data', data: poster };
+  const res = await classify(source, 0);
+  if (stopped || i.pinned || v.poster !== poster || !res.ok) return;
+  let bad = verdict(res.scores) === 'nsfw';
+  if (!bad && settings?.regional && (res.scores.skin ?? 1) >= 0.03) {
+    const r = await findRegions({
+      source: source.kind === 'url' ? { kind: 'url', url: poster } : { kind: 'data', data: poster },
+      suggestive: suggestive(res.scores),
+    });
+    if (r.ok) {
+      v.dataset.saffCover = r.debug || '-';
+      bad = r.whole;
+    }
+  }
+  if (bad && !i.pinned) {
+    i.coverBad = true;
+    hideVideo(v, `kapak görseli uygunsuz · ${why(res.scores)}`);
+  }
+}
+
 /**
- * Updates the regional blur of a playing video, as often as the model allows.
- * Spots follow the people as they move; they are only removed after a few
- * frames in a row with nothing found (the person left the frame). Returns
- * true when the frame should be hidden whole.
+ * Checks a video frame for a woman in revealing clothing (the same rule as
+ * for pictures). Returns true when the video should be hidden.
  */
 async function sampleSeg(v: HTMLVideoElement): Promise<boolean> {
   const i = info(v);
@@ -402,21 +467,12 @@ async function sampleSeg(v: HTMLVideoElement): Promise<boolean> {
     if (stopped || !res.ok) return v.dataset.saff === 'nsfw';
     i.segDone = true;
     v.dataset.saffRegions = res.debug || '-';
-    if (!settings?.regional || i.pinned) {
-      setRegions(v, []);
-      return false;
-    }
+    if (!settings?.regional || i.pinned) return false;
     if (res.whole) {
-      i.emptyStreak = 0;
       i.safeStreak = 0;
-      removeMask(v);
-      setState(v, 'nsfw');
+      hideVideo(v, 'kadında açıklık');
       return true;
     }
-    if (res.regions.length) {
-      i.emptyStreak = 0;
-      setRegions(v, res.regions);
-    } else if (++i.emptyStreak >= 3) setRegions(v, []);
     return false;
   } finally {
     i.segBusy = false;
@@ -454,13 +510,23 @@ function startVideoLoop() {
 function onVideoEvent(e: Event) {
   const v = e.target;
   if (!(v instanceof HTMLVideoElement)) return;
+  const iv = info(v);
+  // A hidden video stays stopped until the user shows it (Alt + click / menu).
+  if ((e.type === 'play' || e.type === 'playing') && v.dataset.saff === 'nsfw' && !iv.pinned && !paused) {
+    v.pause();
+    return;
+  }
+  if (e.type === 'play') return;
   if (e.type === 'emptied') {
     // New source: start over (hidden until the first frame is checked).
     const i = info(v);
     i.tainted = undefined;
     i.safeStreak = 0;
     i.segDone = false;
+    i.coverBad = false;
+    i.coverChecked = undefined;
     if (!i.pinned) setState(v, null);
+    void checkPoster(v);
   }
   info(v).nextAt = 0; // check this frame now
   info(v).segAt = 0;
@@ -492,6 +558,7 @@ function track(el: Element) {
     if (!infos.has(el)) {
       info(el);
       io.observe(el);
+      if (el instanceof HTMLVideoElement && el.poster) void checkPoster(el);
     }
   }
 }
@@ -522,6 +589,10 @@ function onMutations(records: MutationRecord[]) {
   for (const m of records) {
     if (m.type === 'attributes') {
       const el = m.target as Media;
+      if (m.attributeName === 'poster') {
+        if (el instanceof HTMLVideoElement) void checkPoster(el);
+        continue;
+      }
       // New src: hide again right now (before it loads), re-check after load.
       const i = infos.get(el);
       if (i && !i.pinned && srcOf(el) !== i.src) setState(el, null);
@@ -538,7 +609,7 @@ function onMutations(records: MutationRecord[]) {
 }
 
 const mo = new MutationObserver(onMutations);
-const MO_OPTS: MutationObserverInit = { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset'] };
+const MO_OPTS: MutationObserverInit = { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset', 'poster'] };
 
 /** Open shadow roots don't see page CSS, so give them their own copy of the blur rule. */
 const watchedShadows = new WeakSet<ShadowRoot>();
@@ -640,23 +711,20 @@ function applySettings(s: Settings) {
   const host = normalizeHost(location.hostname);
   const off = !s.enabled || s.disabledSites.some((site) => siteMatches(host, site));
   root.style.setProperty('--saff-blur', `${s.blur}px`);
-  setSpotStyle(s.spotScale, s.feather);
   setPaused(off);
   if (prev && prev.regional !== s.regional) {
-    if (!s.regional) clearAll();
-    else {
-      // Re-run visible images through the (cached) pipeline to add masks.
-      document.querySelectorAll<Media>('img,video').forEach((el) => {
-        const i = infos.get(el);
-        if (!i || i.pinned) return;
-        i.segDone = false;
-        i.segAt = 0;
-        if (el instanceof HTMLImageElement && el.dataset.saff === 'safe') {
-          i.src = '';
-          if (i.visible) queueImage(el);
-        }
-      });
-    }
+    document.querySelectorAll<Media>('img,video').forEach((el) => {
+      const i = infos.get(el);
+      if (!i || i.pinned) return;
+      i.segDone = false;
+      i.segAt = 0;
+      if (!s.regional && i.scores) setState(el, verdict(i.scores));
+      else if (s.regional && el instanceof HTMLImageElement && el.dataset.saff === 'safe') {
+        // Re-run cleared images through the (cached) pipeline.
+        i.src = '';
+        if (i.visible) queueImage(el);
+      }
+    });
   }
   // Sensitivity changed: re-decide everything we already scored, no model run needed.
   if (prev && prev.sensitivity !== s.sensitivity) {
@@ -674,7 +742,6 @@ function setPaused(p: boolean) {
   if (p) root.setAttribute('data-saff-off', '');
   else root.removeAttribute('data-saff-off');
   shadowStyles.forEach((s) => (s.disabled = p));
-  setOverlaysHidden(p);
   if (!p) {
     document.querySelectorAll<HTMLImageElement>('img').forEach((img) => {
       if (info(img).visible) queueImage(img);
@@ -698,14 +765,13 @@ function shutdown() {
   mo.disconnect();
   io.disconnect();
   clearTimeout(videoTimer);
-  clearAll();
   document.removeEventListener('load', onLoad, true);
   document.removeEventListener('error', onError, true);
   document.removeEventListener('contextmenu', onContextMenu, true);
   document.removeEventListener('click', onClick, true);
   document.removeEventListener(SHUTDOWN_EVENT, shutdown);
   document.removeEventListener(SHADOW_EVENT, onShadowAttached, true);
-  for (const t of ['loadeddata', 'seeked', 'playing', 'emptied']) document.removeEventListener(t, onVideoEvent, true);
+  for (const t of ['loadeddata', 'seeked', 'play', 'playing', 'emptied']) document.removeEventListener(t, onVideoEvent, true);
   try {
     chrome.storage.onChanged.removeListener(onStorage);
   } catch {
@@ -721,7 +787,7 @@ function start() {
   document.addEventListener('error', onError, true);
   document.addEventListener('contextmenu', onContextMenu, true);
   document.addEventListener('click', onClick, true);
-  for (const t of ['loadeddata', 'seeked', 'playing', 'emptied']) document.addEventListener(t, onVideoEvent, true);
+  for (const t of ['loadeddata', 'seeked', 'play', 'playing', 'emptied']) document.addEventListener(t, onVideoEvent, true);
   mo.observe(document, MO_OPTS);
   scan(document);
   chrome.storage.onChanged.addListener(onStorage);
