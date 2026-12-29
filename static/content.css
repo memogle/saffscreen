@@ -1,0 +1,6 @@
+/* Injected at document_start, before the page paints: every image and video
+   starts blurred and is un-blurred only after the on-device model clears it. */
+html:not([data-saff-off]) img:not([data-saff="safe"]):not([data-saff="shown"]),
+html:not([data-saff-off]) video:not([data-saff="safe"]):not([data-saff="shown"]) {
+  filter: blur(var(--saff-blur, 28px)) !important;
+}
