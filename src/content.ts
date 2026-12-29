@@ -403,7 +403,8 @@ async function sampleVideo(v: HTMLVideoElement) {
           if (stopped || i.pinned) return;
           if (whole) return scheduleVideo(v, 400);
         }
-        if (stopped || i.pinned) return;
+        // The cover check may have finished meanwhile.
+        if (stopped || i.pinned || i.coverBad) return;
         setState(v, 'safe');
         i.segAt = 0;
       }
@@ -523,9 +524,12 @@ function onVideoEvent(e: Event) {
     i.tainted = undefined;
     i.safeStreak = 0;
     i.segDone = false;
-    i.coverBad = false;
-    i.coverChecked = undefined;
-    if (!i.pinned) setState(v, null);
+    // Same cover picture: its verdict still stands.
+    if (i.coverChecked !== v.poster) {
+      i.coverBad = false;
+      i.coverChecked = undefined;
+    }
+    if (!i.pinned) setState(v, i.coverBad ? 'nsfw' : null);
     void checkPoster(v);
   }
   info(v).nextAt = 0; // check this frame now

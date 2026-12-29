@@ -10,7 +10,7 @@ import { setWasmPaths } from '@tensorflow/tfjs-backend-wasm';
 import { loadGraphModel, type GraphModel } from '@tensorflow/tfjs-converter';
 import { CLASS_ORDER, type ClassifyResponse, type OffscreenClassify, type OffscreenRegions, type Region, type RegionsResponse, type Scores } from './shared';
 import { getSegmenter } from './segmenter';
-import { detectorBackend, getDetector, revealingRegions } from './detector';
+import { detectorBackend, getDetector, revealingRegions, type Revealing } from './detector';
 import { softwareGL } from './gpu';
 
 const SIZE = 224;
@@ -270,6 +270,61 @@ let regionChain: Promise<unknown> = Promise.resolve();
 const latestSlot = new Map<string, number>();
 let regionSeq = 0;
 
+/** NSFW scores for a bitmap (one picture, outside the batch queue). */
+async function quickScores(bmp: ImageBitmap): Promise<Scores> {
+  const model = await getModel();
+  const small = await createImageBitmap(bmp, { resizeWidth: SIZE, resizeHeight: SIZE, resizeQuality: 'medium' });
+  try {
+    const s = { ...skinStats(small) } as Scores;
+    const out = tf.tidy(() => model.predict(tf.div(tf.cast(tf.stack([tf.browser.fromPixels(small)]), 'float32'), 255)) as tf.Tensor);
+    const p = (await out.data()) as Float32Array;
+    out.dispose();
+    CLASS_ORDER.forEach((c, k) => (s[c] = p[k]));
+    return s;
+  } finally {
+    small.close();
+  }
+}
+
+/**
+ * Campaign banners and collages put several small photos in one wide (or
+ * tall) picture. Squeezed to the model's input size the people become tiny
+ * and the picture as a whole looks harmless, so look at overlapping square
+ * tiles too. The first revealing tile hides the whole picture.
+ */
+async function checkTiles(bmp: ImageBitmap, full: Revealing): Promise<Revealing> {
+  const W = bmp.width;
+  const H = bmp.height;
+  const side = Math.min(W, H);
+  const long = Math.max(W, H);
+  if (long / side < 1.8 || side < 120) return full;
+  const n = Math.min(6, Math.ceil((long - side) / (side / 2)) + 1);
+  const step = (long - side) / Math.max(1, n - 1);
+  const notes = [full.debug];
+  for (let k = 0; k < n; k++) {
+    const off = Math.round(k * step);
+    const tile = await createImageBitmap(bmp, W > H ? off : 0, W > H ? 0 : off, side, side);
+    try {
+      const sc = await quickScores(tile);
+      const explicit = sc.porn + sc.hentai;
+      const sugg = sc.sexy + explicit;
+      if ((sc.skin ?? 1) >= 0.04 && (explicit >= 0.45 || sc.sexy >= 0.75)) {
+        notes.push(`parça ${k + 1}/${n}: müstehcen ${(sugg * 100).toFixed(0)}%`);
+        return { regions: [], whole: true, debug: notes.join(' ‖ ') };
+      }
+      const r = await revealingRegions(tile, sugg);
+      if (r.whole) {
+        notes.push(`parça ${k + 1}/${n}: ${r.debug}`);
+        return { regions: [], whole: true, debug: notes.join(' ‖ ') };
+      }
+    } finally {
+      tile.close();
+    }
+  }
+  notes.push(`${n} parça temiz`);
+  return { ...full, debug: notes.join(' ‖ ') };
+}
+
 async function regions(req: OffscreenRegions): Promise<RegionsResponse> {
   if (req.key) {
     const hit = regionCache.get(req.key);
@@ -283,7 +338,8 @@ async function regions(req: OffscreenRegions): Promise<RegionsResponse> {
     if (blob.type.includes('svg')) return { ok: true, regions: [], whole: false };
     const bmp = await createImageBitmap(blob);
     try {
-      const r = await revealingRegions(bmp, req.suggestive ?? 0, !!req.slot);
+      let r = await revealingRegions(bmp, req.suggestive ?? 0, !!req.slot);
+      if (!r.whole && !req.slot) r = await checkTiles(bmp, r);
       if (req.key) {
         regionCache.set(req.key, r);
         if (regionCache.size > 2000) regionCache.delete(regionCache.keys().next().value!);

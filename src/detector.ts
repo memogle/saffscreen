@@ -156,7 +156,7 @@ function grow(d: Det, left: number, top: number, right: number, bottom: number):
 }
 
 /** Long-hair share (see longHair) a face needs to count as a woman's. */
-const MIN_HAIR = 0.06;
+const MIN_HAIR = 0.04;
 
 function dist(a: Det, b: Det): number {
   return Math.hypot(a.x + a.w / 2 - b.x - b.w / 2, a.y + a.h / 2 - b.y - b.h / 2);
@@ -221,8 +221,12 @@ export async function revealingRegions(bmp: ImageBitmap, suggestive = 0, fast = 
     return min != null && d.score >= min && !(anyMaleBody && d.label === 'BUTTOCKS_EXPOSED');
   });
   if (explicit.length) {
-    notes.push(...explicit.map((d) => `${d.label} ${d.score.toFixed(2)}`));
-    return done([], true);
+    // Bottles, fruit and fabric can look like nudity to the detector: the box
+    // must hold real bare skin.
+    const sk = await skinMap(bmp);
+    const real = explicit.filter((d) => sk.share(d.x / W, d.y / H, (d.x + d.w) / W, (d.y + d.h) / H) >= 0.2);
+    notes.push(...explicit.map((d) => `${d.label} ${d.score.toFixed(2)}${real.includes(d) ? '' : ' (ten yok, yok sayıldı)'}`));
+    if (real.length) return done([], true);
   }
 
   // Weak face boxes are often not faces at all: ignore them.
@@ -243,10 +247,35 @@ export async function revealingRegions(bmp: ImageBitmap, suggestive = 0, fast = 
   const womanFace = new Map<Det, boolean>();
   for (const f of faces) {
     const h = longHair(skin, f, W, H);
-    const chest = dets.some(
-      (d) => ((d.label === 'FEMALE_BREAST_COVERED' && d.score >= 0.65) || (d.label === 'FEMALE_BREAST_EXPOSED' && d.score >= 0.3)) && near(f, d, 3),
+    // Tied-back hair shows no hair below the chin, so a confident female
+    // body under the face also counts: a strong chest box, or two different
+    // female-only boxes (chest + bikini bottom, ...). Men never get these
+    // together; a man's chest alone reaches at most ~0.5.
+    const body = dets.filter((d) => near(f, d, 6));
+    const strongChest = body.some(
+      (d) => (d.label === 'FEMALE_BREAST_COVERED' && d.score >= 0.65) || (d.label === 'FEMALE_BREAST_EXPOSED' && d.score >= 0.3),
     );
-    womanFace.set(f, f.label === 'FACE_FEMALE' && (h >= MIN_HAIR || (h >= 0.02 && chest)));
+    const femaleKinds = new Set(
+      body
+        .filter(
+          (d) =>
+            (d.label === 'FEMALE_BREAST_COVERED' && d.score >= 0.4) ||
+            (d.label === 'FEMALE_GENITALIA_COVERED' && d.score >= 0.4) ||
+            (d.label === 'FEMALE_BREAST_EXPOSED' && d.score >= 0.3) ||
+            (d.label === 'FEMALE_GENITALIA_EXPOSED' && d.score >= 0.3),
+        )
+        .map((d) => d.label),
+    );
+    // Bare shoulders around a chest box (strapless, off-shoulder, tied-up hair).
+    const bareChest =
+      body.some((d) => d.label === 'FEMALE_BREAST_COVERED' && d.score >= 0.45) &&
+      body.some((d) => d.label === 'ARMPITS_EXPOSED' && d.score >= 0.4) &&
+      f.score >= 0.75;
+    const male = dets.some((d) => d.label === 'FACE_MALE' && d.score >= f.score - 0.1 && near(d, f, 0.6));
+    womanFace.set(
+      f,
+      f.label === 'FACE_FEMALE' && !male && (h >= MIN_HAIR || ((f.score >= 0.7 && (strongChest || femaleKinds.size >= 2)) || bareChest)),
+    );
     notes.push(`yüz ${f.label === 'FACE_FEMALE' ? 'K' : 'E'} ${f.score.toFixed(2)} saç ${(h * 100).toFixed(0)}% → ${womanFace.get(f) ? 'kadın' : 'erkek'}`);
   }
   const nearestFace = (cx: number, cy: number): Det | undefined => {
@@ -271,6 +300,9 @@ export async function revealingRegions(bmp: ImageBitmap, suggestive = 0, fast = 
   const bodyCues = dets.filter((d) => {
     const min = FEMALE_BODY[d.label];
     if (min == null || d.score < min || anyMaleBody) return false;
+    // A body box with no skin in or around it is usually an object.
+    const z = grow(d, 0.3, 0.3, 0.3, 0.3);
+    if (skin.share(z.x / W, z.y / H, (z.x + z.w) / W, (z.y + z.h) / H) < 0.12) return false;
     return belongsToWoman((d.x + d.w / 2) / W, (d.y + d.h / 2) / H);
   });
   const women = [...womanFace.values()].some(Boolean) || bodyCues.length > 0 || (!faces.length && suggestive >= 0.2 && !anyMaleBody);
@@ -325,7 +357,7 @@ export async function revealingRegions(bmp: ImageBitmap, suggestive = 0, fast = 
     if ((top + 5.6 * fh) / H < 0.97) {
       const thigh = zone(cx - 1.4 * fw, top + 5.2 * fh, cx + 1.4 * fw, Math.min(H, top + 7.4 * fh));
       notes.push(`uyluk ${pct(thigh)}`);
-      if (thigh >= 0.35) reasons.push(`mini etek / şort (uyluk ten ${pct(thigh)})`);
+      if (thigh >= 0.3) reasons.push(`mini etek / şort (uyluk ten ${pct(thigh)})`);
     }
   }
 
@@ -341,7 +373,7 @@ export async function revealingRegions(bmp: ImageBitmap, suggestive = 0, fast = 
 
   // The NSFW model is fairly sure this is suggestive and there is a woman: when unsure, cover.
   if (suggestive >= 0.55) reasons.push(`kışkırtıcı ${suggestive.toFixed(2)}`);
-  if (skin.bareRatio >= 0.35 && faces.every((f) => womanFace.get(f))) reasons.push(`çoğu açık (${pct(skin.bareRatio)})`);
+  if (skin.bareRatio >= 0.35 && (womanFaces().length > 0 || bodyCues.length > 0 || (!faces.length && suggestive >= 0.2)) && faces.every((f) => womanFace.get(f))) reasons.push(`çoğu açık (${pct(skin.bareRatio)})`);
 
   notes.push(reasons.length ? `UYGUNSUZ: ${reasons.join(', ')}` : 'uygun');
   return done([], reasons.length > 0);
